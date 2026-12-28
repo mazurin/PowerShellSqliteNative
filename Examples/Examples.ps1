@@ -1,5 +1,5 @@
 ﻿# ==============================================================================
-# Примеры использования модуля SqliteNative (Часть 1 из 2)
+# Примеры использования модуля SqliteNative
 # ==============================================================================
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Import-Module (Join-Path $RepoRoot "SqliteNative\SqliteNative.psd1") -Force
@@ -39,20 +39,20 @@ try {
     Invoke-SqliteQuery -Connection $db -Query "INSERT INTO Departments (Name) VALUES (?);" -Parameters @("Разработка")
     Invoke-SqliteQuery -Connection $db -Query "INSERT INTO Departments (Name) VALUES (?);" -Parameters @("Бухгалтерия")
 
-    # Обновление записи
+    # Обновление записи (позиционные параметры ?)
     Invoke-SqliteQuery -Connection $db -Query "UPDATE Departments SET Name = ? WHERE Name = ?;" `
         -Parameters @("Отдел разработки ПО", "Разработка")
 
-    # Пример использования именованных параметров (@Name, :Name)
-    $foundUsers = Invoke-SqliteQuery -Connection $db `
-        -Query "SELECT * FROM Users WHERE Name = @UserName AND Active = :IsActive;" `
+    # Выборка с именованными параметрами (@DeptName, :MinId)
+    $foundDept = Invoke-SqliteQuery -Connection $db `
+        -Query "SELECT * FROM Departments WHERE Name = @DeptName AND Id >= :MinId;" `
         -Parameters @{
-            UserName = "Иван"
-            IsActive = 1
+            DeptName = "Бухгалтерия"
+            MinId    = 1
         }
-    $foundUsers | Format-Table -AutoSize
+    $foundDept | Format-Table -AutoSize
 
-    # Выборка данных
+    # Выборка всех данных
     $depts = Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Departments ORDER BY Id;"
     $depts | Format-Table -AutoSize
 

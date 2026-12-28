@@ -8,10 +8,7 @@
 
 - **Нулевые внешние зависимости:** требуется только сам файл `sqlite3.dll`.
 - **Полная поддержка кириллицы:** корректный маршалинг строк в UTF-8 для данных и UTF-16 для имён столбцов.
-
-- **Безопасность:** встроенная параметризация запросов (`?`) для защиты от SQL-инъекций, автоматическое экранирование идентификаторов (имён таблиц и столбцов со спецсимволами) и корректная обработка всех типов SQLite (`INTEGER`, `REAL`, `TEXT`, `BLOB`, `NULL`).
-  `REAL`, `TEXT`, `BLOB`, `NULL`).
-
+- **Безопасность:** встроенная параметризация запросов (`?`, `@Name`, `:Name`, `$Name`) для защиты от SQL-инъекций, автоматическое экранирование идентификаторов (имён таблиц и столбцов со спецсимволами) и корректная обработка всех типов SQLite (`INTEGER`, `REAL`, `TEXT`, `BLOB`, `NULL`).
 - **Высокая производительность:** пакетная вставка данных через конвейер с переиспользованием скомпилированных выражений (`sqlite3_reset`) внутри единой транзакции.
 - **Конкурентный доступ:** поддержка ожидания блокировок (`BusyTimeout`) и режима журналирования `WAL`.
 
@@ -93,7 +90,7 @@ $db | Close-SqliteDatabase
 
 - `-Connection <SqliteNative.Connection>` _(обязательный)_ — активный объект подключения.
 - `-Query <String>` _(обязательный)_ — текст SQL-запроса.
-- `-Parameters <Object[]>` — массив позиционных параметров (подставляются вместо символов `?`).
+- `-Parameters <Object[] | IDictionary>` — массив позиционных параметров (подставляются вместо символов `?`) или хэш-таблица (`@{ ... }`) для именованных параметров (`@Name`, `:Name`, `$Name`).
 
 **Соответствие типов PowerShell -> SQLite:**
 
@@ -106,10 +103,18 @@ $db | Close-SqliteDatabase
 **Примеры:**
 
 ```powershell
-# Выборка с параметрами
-users = Invoke-SqliteQuery -Connection $db `
+# Выборка с позиционными параметрами (?)
+$users = Invoke-SqliteQuery -Connection $db `
     -Query "SELECT Id, Name FROM Users WHERE Age >= ? AND Role = ?;" `
     -Parameters @(18, "Admin")
+
+# Выборка с именованными параметрами (@Name, :Name, $Name)
+$filtered = Invoke-SqliteQuery -Connection $db `
+    -Query "SELECT * FROM Users WHERE Name = @Name AND Age >= :MinAge;" `
+    -Parameters @{
+        Name   = "Иван"
+        MinAge = 25
+    }
 
 # Запись бинарных данных (BLOB)
 [byte[]]$fileBytes = [System.IO.File]::ReadAllBytes(".\icon.png")
@@ -118,18 +123,7 @@ Invoke-SqliteQuery -Connection $db `
     -Parameters @("icon.png", (,$fileBytes))
 ```
 
-**Именованные параметры (`@Name`, `:Name`, `$Name`)**
-
-Помимо позиционных параметров (`?`), функция `Invoke-SqliteQuery` поддерживает передачу хэш-таблицы (`@{ ... }`) для именованных плейсхолдеров. Префикс (`@`, `:` или `$`) в ключах словаря можно не указывать — модуль определит его автоматически:
-
-```powershell
-Invoke-SqliteQuery -Connection \$db `
-    -Query "SELECT * FROM Users WHERE Name = @Name AND Age >= :MinAge;" `
-    -Parameters @{
-        Name   = "Иван"
-        MinAge = 25
-    }
-```
+---
 
 ## Справочник функций: Транзакции и массовая вставка
 
@@ -176,7 +170,7 @@ $batch = @(
     @{ Id = 1; Name = "Иван" }
     @{ Id = 2; Name = "Мария" }
 )
-Add-SqliteData -Connection $db -TableName "Users" -Data batch -OrIgnore
+Add-SqliteData -Connection $db -TableName "Users" -Data $batch -OrIgnore
 ```
 
 ---

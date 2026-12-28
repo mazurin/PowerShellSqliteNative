@@ -8,7 +8,7 @@ A lightweight PowerShell module for working directly with SQLite databases via t
 
 - **Zero external dependencies:** Requires only the `sqlite3.dll` binary itself.
 - **Full Unicode support:** Proper UTF-8 marshaling for data payloads and UTF-16 for column headers.
-- **Safe execution:** Built-in query parameterization (`?`) to prevent SQL injection, automatic identifier quoting (`"..."`) for table and column names with special characters, and clean mapping for all SQLite types (`INTEGER`, `REAL`, `TEXT`, `BLOB`, `NULL`).
+- **Safe execution:** Built-in query parameterization (`?`, `@Name`, `:Name`, `$Name`) to prevent SQL injection, automatic identifier quoting (`"..."`) for table and column names with special characters, and clean mapping for all SQLite types (`INTEGER`, `REAL`, `TEXT`, `BLOB`, `NULL`).
 - **High performance:** Pipeline bulk loading that reuses compiled statements (`sqlite3_reset`) inside a single transaction.
 - **Concurrent access:** Supports lock wait timeouts (`BusyTimeout`) and `WAL` journaling mode.
 
@@ -90,7 +90,7 @@ General-purpose function for executing any SQL statements (`CREATE`, `ALTER`, `I
 
 - `-Connection <SqliteNative.Connection>` _(mandatory)_ — active connection object.
 - `-Query <String>` _(mandatory)_ — SQL query text.
-- `-Parameters <Object[]>` — array of positional parameters (substituted for `?` placeholders).
+- `-Parameters <Object[] | IDictionary>` — array of positional parameters (substituted for `?` placeholders) or a hashtable (`@{ ... }`) for named parameters (`@Name`, `:Name`, `$Name`).
 
 **PowerShell -> SQLite Type Mapping:**
 
@@ -103,10 +103,18 @@ General-purpose function for executing any SQL statements (`CREATE`, `ALTER`, `I
 **Examples:**
 
 ```powershell
-# Parameterized SELECT query
+# Parameterized SELECT query (positional)
 $users = Invoke-SqliteQuery -Connection $db `
     -Query "SELECT Id, Name FROM Users WHERE Age >= ? AND Role = ?;" `
     -Parameters @(18, "Admin")
+
+# Parameterized SELECT query (named: @Name, :Name, $Name)
+$filtered = Invoke-SqliteQuery -Connection $db `
+    -Query "SELECT * FROM Users WHERE Name = @Name AND Age >= :MinAge;" `
+    -Parameters @{
+        Name   = "John"
+        MinAge = 25
+    }
 
 # Writing binary data (BLOB)
 [byte[]]$fileBytes = [System.IO.File]::ReadAllBytes(".\icon.png")
@@ -135,19 +143,6 @@ Invoke-SqliteTransaction -Connection $db -ScriptBlock {
     Invoke-SqliteQuery -Connection $db -Query "UPDATE Wallets SET Balance = Balance - 500 WHERE UserId = 1;"
     Invoke-SqliteQuery -Connection $db -Query "UPDATE Wallets SET Balance = Balance + 500 WHERE UserId = 2;"
 }
-```
-
-**Named Parameters (`@Name`, `:Name`, `$Name`)**
-
-In addition to positional parameters (`?`), `Invoke-SqliteQuery` accepts a hashtable (`@{ ... }`) for named placeholders. Including the prefix (`@`, `:`, or `$`) in dictionary keys is optional—the module resolves it automatically:
-
-```powershell
-Invoke-SqliteQuery -Connection \$db `
-    -Query "SELECT * FROM Users WHERE Name = @Name AND Age >= :MinAge;" `
-    -Parameters @{
-        Name   = "John"
-        MinAge = 25
-    }
 ```
 
 ---
