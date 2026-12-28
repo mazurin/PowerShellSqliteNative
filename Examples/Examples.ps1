@@ -1,5 +1,6 @@
 ﻿# ==============================================================================
-# Примеры использования модуля SqliteNative
+# Примеры использования модуля SqliteNative (v1.1.0)
+# Демонстрация всех 10 командлетов модуля
 # ==============================================================================
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Import-Module (Join-Path $RepoRoot "SqliteNative\SqliteNative.psd1") -Force
@@ -33,17 +34,17 @@ try {
     Get-SqliteTableInfo -Connection $db -TableName "Departments" | Format-Table -AutoSize
 
     # --------------------------------------------------------------------------
-    # 4. Invoke-SqliteQuery: Одиночные вставки, обновление и выборка с параметрами
+    # 4. Invoke-SqliteQuery: Одиночные запросы, именованные параметры и мультизапросы (pzTail)
     # --------------------------------------------------------------------------
-    Write-Host "4. Выполняем одиночные запросы (INSERT, UPDATE, SELECT)..." -ForegroundColor Cyan
+    Write-Host "4. Выполняем одиночные запросы (позиционные и именованные параметры)..." -ForegroundColor Cyan
     Invoke-SqliteQuery -Connection $db -Query "INSERT INTO Departments (Name) VALUES (?);" -Parameters @("Разработка")
     Invoke-SqliteQuery -Connection $db -Query "INSERT INTO Departments (Name) VALUES (?);" -Parameters @("Бухгалтерия")
 
-    # Обновление записи (позиционные параметры ?)
+    # Обновление записи (позиционные параметры)
     Invoke-SqliteQuery -Connection $db -Query "UPDATE Departments SET Name = ? WHERE Name = ?;" `
         -Parameters @("Отдел разработки ПО", "Разработка")
 
-    # Выборка с именованными параметрами (@DeptName, :MinId)
+    # Выборка с именованными параметрами (@Name, :MinId)
     $foundDept = Invoke-SqliteQuery -Connection $db `
         -Query "SELECT * FROM Departments WHERE Name = @DeptName AND Id >= :MinId;" `
         -Parameters @{
@@ -52,7 +53,17 @@ try {
         }
     $foundDept | Format-Table -AutoSize
 
-    # Выборка всех данных
+    # Выполнение пакета SQL-запросов в одной строке (pzTail)
+    Write-Host "4.1. Выполняем пакет SQL-инструкций за один вызов (pzTail)..." -ForegroundColor Cyan
+    $batchSql = @"
+        CREATE TABLE AuditLog (Id INTEGER PRIMARY KEY AUTOINCREMENT, Event TEXT NOT NULL);
+        INSERT INTO AuditLog (Event) VALUES ('Инициализация базы данных; шаг 1');
+        INSERT INTO AuditLog (Event) VALUES ('Проверка мультизапросов; шаг 2');
+"@
+    Invoke-SqliteQuery -Connection $db -Query $batchSql
+    Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM AuditLog;" | Format-Table -AutoSize
+
+    # Выборка всех отделов
     $depts = Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Departments ORDER BY Id;"
     $depts | Format-Table -AutoSize
 
@@ -83,13 +94,35 @@ try {
     )
     Add-SqliteData -Connection $db -TableName "Employees" -Data $moreEmployees -OrIgnore
 
-    Write-Host "Содержимое таблицы 'Employees':" -ForegroundColor Green
-    Invoke-SqliteQuery -Connection $db -Query "SELECT EmpId, FullName, Salary, length(Badge) AS BadgeBytes FROM Employees;" | Format-Table -AutoSize
+    Write-Host "Содержимое таблицы 'Employees' после вставки:" -ForegroundColor Green
+    Invoke-SqliteQuery -Connection $db -Query "SELECT EmpId, FullName, Salary, length(Badge) AS BadgeBytes FROM Employees ORDER BY EmpId;" | Format-Table -AutoSize
 
     # --------------------------------------------------------------------------
-    # 6. Invoke-SqliteTransaction: Безопасные транзакции (COMMIT и ROLLBACK)
+    # 6. Update-SqliteData и Remove-SqliteData: Обновление и удаление по ключу / условию
     # --------------------------------------------------------------------------
-    Write-Host "6. Тестируем транзакции..." -ForegroundColor Cyan
+    Write-Host "6. Пакетное обновление (Update-SqliteData) и удаление (Remove-SqliteData)..." -ForegroundColor Cyan
+
+    # Обновляем зарплату и ФИО для двух сотрудников по ключу EmpId
+    @(
+        @{ EmpId = 101; FullName = "Иванов Иван (Ведущий)"; Salary = 175000.00 }
+        @{ EmpId = 104; FullName = "Смирнова Ольга";        Salary = 155000.00 }
+    ) | Update-SqliteData -Connection $db -TableName "Employees" -KeyColumns "EmpId"
+
+    # Удаляем одного сотрудника по объекту (ключ EmpId = 103)
+    @(
+        @{ EmpId = 103 }
+    ) | Remove-SqliteData -Connection $db -TableName "Employees" -KeyColumns "EmpId"
+
+    # Удаляем записи из AuditLog по SQL-условию с именованным параметром
+    Remove-SqliteData -Connection $db -TableName "AuditLog" -Where "Id = @TargetId" -Parameters @{ TargetId = 1 }
+
+    Write-Host "Содержимое таблицы 'Employees' после обновления и удаления:" -ForegroundColor Green
+    Invoke-SqliteQuery -Connection $db -Query "SELECT EmpId, FullName, Salary FROM Employees ORDER BY EmpId;" | Format-Table -AutoSize
+
+    # --------------------------------------------------------------------------
+    # 7. Invoke-SqliteTransaction: Безопасные транзакции (COMMIT и ROLLBACK)
+    # --------------------------------------------------------------------------
+    Write-Host "7. Тестируем транзакции..." -ForegroundColor Cyan
 
     # А) Успешная транзакция (повышаем зарплату всем на 10%)
     Invoke-SqliteTransaction -Connection $db -ScriptBlock {
@@ -113,9 +146,9 @@ try {
 }
 finally {
     # --------------------------------------------------------------------------
-    # 7. Close-SqliteDatabase: Обязательное закрытие соединения
+    # 8. Close-SqliteDatabase: Обязательное закрытие соединения
     # --------------------------------------------------------------------------
-    Write-Host "7. Закрываем соединение и удаляем временную БД..." -ForegroundColor Cyan
+    Write-Host "8. Закрываем соединение и удаляем временную БД..." -ForegroundColor Cyan
     Close-SqliteDatabase -Connection $db
     Remove-Item "$dbPath*" -Force -ErrorAction SilentlyContinue
 }

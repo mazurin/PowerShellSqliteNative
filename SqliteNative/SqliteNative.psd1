@@ -3,7 +3,7 @@
     RootModule = 'SqliteNative.psm1'
 
     # Версия модуля (SemVer)
-    ModuleVersion = '1.0.0'
+    ModuleVersion = '1.1.0'
 
     # Уникальный идентификатор модуля
     GUID = '9f4a8b2c-3d1e-4f7a-8c5b-6e2d1a0f9b4c'
@@ -28,6 +28,8 @@
         'Invoke-SqliteQuery',
         'Invoke-SqliteTransaction',
         'Add-SqliteData',
+        'Update-SqliteData',
+        'Remove-SqliteData',
         'Test-SqliteTable',
         'Get-SqliteTableInfo',
         'New-SqliteTable'

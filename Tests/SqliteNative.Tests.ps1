@@ -617,5 +617,154 @@ Describe "Тестирование модуля SqliteNative (PowerShell 5.1)" {
             } | Should Throw
         }
     }
+
+    Context "Выполнение нескольких SQL-запросов в одной строке (pzTail)" {
+        $db = $null
+        BeforeEach { $db = Open-SqliteDatabase -Path ":memory:" }
+        AfterEach  { if ($db -and $db.IsOpen) { Close-SqliteDatabase -Connection $db } }
+
+        It "Должен последовательно выполнять пакет DDL и DML запросов из одной строки" {
+            $script = @"
+                CREATE TABLE Categories (Id INTEGER PRIMARY KEY, Title TEXT);
+                CREATE TABLE Notes (Id INTEGER PRIMARY KEY, CatId INTEGER, Body TEXT);
+                INSERT INTO Categories (Id, Title) VALUES (1, 'Работа');
+                INSERT INTO Notes (Id, CatId, Body) VALUES (10, 1, 'Первая заметка');
+                INSERT INTO Notes (Id, CatId, Body) VALUES (20, 1, 'Вторая заметка');
+                -- Завершающий комментарий и пробелы
+"@
+            Invoke-SqliteQuery -Connection $db -Query $script
+
+            $notes = @(Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Notes ORDER BY Id;")
+            $notes.Count | Should Be 2
+            $notes[0].Body | Should Be "Первая заметка"
+            $notes[1].Body | Should Be "Вторая заметка"
+        }
+
+        It "Должен корректно обрабатывать точки с запятой внутри строк, комментариев и триггеров BEGIN ... END;" {
+            $script = @"
+                CREATE TABLE AuditLog (Msg TEXT);
+                CREATE TABLE Items (Id INTEGER PRIMARY KEY, Name TEXT);
+                CREATE TRIGGER trg_items_insert AFTER INSERT ON Items
+                BEGIN
+                    INSERT INTO AuditLog (Msg) VALUES ('Добавлен: ' || NEW.Name || '; проверка;');
+                END;
+                INSERT INTO Items (Id, Name) VALUES (1, 'Товар; с точкой с запятой');
+"@
+            Invoke-SqliteQuery -Connection $db -Query $script
+
+            $log = Invoke-SqliteQuery -Connection $db -Query "SELECT Msg FROM AuditLog;"
+            $log.Msg | Should Be "Добавлен: Товар; с точкой с запятой; проверка;"
+        }
+
+        It "Должен возвращать объединенный поток результатов при нескольких SELECT в одной строке" {
+            $res = @(Invoke-SqliteQuery -Connection $db -Query "SELECT 1 AS Val; SELECT 2 AS Val;")
+            $res.Count | Should Be 2
+            $res[0].Val | Should Be 1
+            $res[1].Val | Should Be 2
+        }
+
+        It "Должен разрешать параметры для одиночного запроса с завершающими комментариями" {
+            Invoke-SqliteQuery -Connection $db -Query "CREATE TABLE SingleParam (Id INTEGER, Name TEXT);"
+            Invoke-SqliteQuery -Connection $db `
+                -Query "INSERT INTO SingleParam VALUES (@Id, @Name); -- хвостовой комментарий" `
+                -Parameters @{ Id = 1; Name = "Тест" }
+
+            $row = Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM SingleParam;"
+            $row.Name | Should Be "Тест"
+        }
+
+        It "Должен выбрасывать исключение при передаче -Parameters для пакета из нескольких запросов" {
+            {
+                Invoke-SqliteQuery -Connection $db `
+                    -Query "SELECT ? AS A; SELECT ? AS B;" `
+                    -Parameters @(1, 2)
+            } | Should Throw
+        }
+    }
+
+    Context "Обновление и удаление данных: Update-SqliteData и Remove-SqliteData" {
+        $db = $null
+        BeforeEach {
+            $db = Open-SqliteDatabase -Path ":memory:"
+            New-SqliteTable -Connection $db -TableName "Catalog" -Columns ([ordered]@{
+                Id       = "INTEGER PRIMARY KEY"
+                Category = "TEXT"
+                Title    = "TEXT NOT NULL"
+                Price    = "REAL"
+            })
+            @(
+                @{ Id = 1; Category = "Books"; Title = "Книга 1"; Price = 500 }
+                @{ Id = 2; Category = "Books"; Title = "Книга 2"; Price = 700 }
+                @{ Id = 3; Category = "Games"; Title = "Игра 1";  Price = 1500 }
+            ) | Add-SqliteData -Connection $db -TableName "Catalog"
+        }
+        AfterEach {
+            if ($db -and $db.IsOpen) { Close-SqliteDatabase -Connection $db }
+        }
+
+        It "Update-SqliteData должен обновлять строки по умолчанию по столбцу Id через конвейер" {
+            @(
+                [PSCustomObject]@{ Id = 1; Title = "Книга 1 (2-е изд.)"; Price = 550 }
+                [PSCustomObject]@{ Id = 3; Title = "Игра 1 (GOTY)";      Price = 1990 }
+            ) | Update-SqliteData -Connection $db -TableName "Catalog"
+
+            $rows = @(Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Catalog ORDER BY Id;")
+            $rows[0].Title | Should Be "Книга 1 (2-е изд.)"
+            $rows[0].Price | Should Be 550
+            $rows[1].Price | Should Be 700
+            $rows[2].Title | Should Be "Игра 1 (GOTY)"
+            $rows[2].Price | Should Be 1990
+        }
+
+        It "Update-SqliteData должен поддерживать составной ключ (-KeyColumns)" {
+            @(
+                @{ Category = "Books"; Title = "Книга 2"; Price = 650 }
+            ) | Update-SqliteData -Connection $db -TableName "Catalog" -KeyColumns @("Category", "Title")
+
+            $book2 = Invoke-SqliteQuery -Connection $db -Query "SELECT Price FROM Catalog WHERE Id = 2;"
+            $book2.Price | Should Be 650
+        }
+
+        It "Update-SqliteData должен откатывать транзакцию при ошибке в середине пакета" {
+            {
+                @(
+                    @{ Id = 1; Title = "Валидное обновление"; Price = 100 }
+                    @{ Id = 2; Title = $null;                 Price = 200 } # Нарушение NOT NULL
+                ) | Update-SqliteData -Connection $db -TableName "Catalog"
+            } | Should Throw
+
+            $db.InTransaction | Should Be $false
+            $row1 = Invoke-SqliteQuery -Connection $db -Query "SELECT Title FROM Catalog WHERE Id = 1;"
+            $row1.Title | Should Be "Книга 1"
+        }
+
+        It "Remove-SqliteData должен удалять записи по объектам из конвейера (-KeyColumns)" {
+            @(
+                @{ Id = 1 }
+                @{ Id = 3 }
+            ) | Remove-SqliteData -Connection $db -TableName "Catalog"
+
+            $rows = @(Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Catalog;")
+            $rows.Count | Should Be 1
+            $rows[0].Id | Should Be 2
+        }
+
+        It "Remove-SqliteData должен удалять записи по условию -Where с параметрами" {
+            Remove-SqliteData -Connection $db -TableName "Catalog" `
+                -Where "Category = @Cat AND Price > :MinPrice" `
+                -Parameters @{ Cat = "Books"; MinPrice = 600 }
+
+            $rows = @(Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Catalog ORDER BY Id;")
+            $rows.Count | Should Be 2
+            $rows[0].Id | Should Be 1
+            $rows[1].Id | Should Be 3
+        }
+
+        It "Remove-SqliteData должен корректно обрабатывать пустые коллекции без ошибок" {
+            $empty = @()
+            { $empty | Remove-SqliteData -Connection $db -TableName "Catalog" } | Should Not Throw
+            $db.InTransaction | Should Be $false
+        }
+    }
 }
 

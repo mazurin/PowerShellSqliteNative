@@ -9,7 +9,8 @@ A lightweight PowerShell module for working directly with SQLite databases via t
 - **Zero external dependencies:** Requires only the `sqlite3.dll` binary itself.
 - **Full Unicode support:** Proper UTF-8 marshaling for data payloads and UTF-16 for column headers.
 - **Safe execution:** Built-in query parameterization (`?`, `@Name`, `:Name`, `$Name`) to prevent SQL injection, automatic identifier quoting (`"..."`) for table and column names with special characters, and clean mapping for all SQLite types (`INTEGER`, `REAL`, `TEXT`, `BLOB`, `NULL`).
-- **High performance:** Pipeline bulk loading that reuses compiled statements (`sqlite3_reset`) inside a single transaction.
+- **Multi-statement scripts:** Executes semicolon-separated SQL batches (including `BEGIN ... END;` triggers and comments) in a single call via `pzTail`.
+- **High performance:** Pipeline bulk insert, update, and delete operations that reuse compiled statements (`sqlite3_reset`) inside a single transaction.
 - **Concurrent access:** Supports lock wait timeouts (`BusyTimeout`) and `WAL` journaling mode.
 
 ---
@@ -84,13 +85,13 @@ $db | Close-SqliteDatabase
 
 ### 3. `Invoke-SqliteQuery`
 
-General-purpose function for executing any SQL statements (`CREATE`, `ALTER`, `INSERT`, `UPDATE`, `DELETE`, `SELECT`, `PRAGMA`). For `SELECT` queries, returns an array of `[PSCustomObject]` items.
+General-purpose function for executing single SQL statements (`CREATE`, `ALTER`, `INSERT`, `UPDATE`, `DELETE`, `SELECT`, `PRAGMA`) or multi-statement SQL scripts separated by semicolons (`pzTail`). For `SELECT` queries, returns an array of `[PSCustomObject]` items.
 
 **Parameters:**
 
 - `-Connection <SqliteNative.Connection>` _(mandatory)_ — active connection object.
-- `-Query <String>` _(mandatory)_ — SQL query text.
-- `-Parameters <Object[] | IDictionary>` — array of positional parameters (substituted for `?` placeholders) or a hashtable (`@{ ... }`) for named parameters (`@Name`, `:Name`, `$Name`).
+- `-Query <String>` _(mandatory)_ — SQL query text or multi-statement SQL script.
+- `-Parameters <Object[] | IDictionary>` — array of positional parameters (substituted for `?` placeholders) or a hashtable (`@{ ... }`) for named parameters (`@Name`, `:Name`, `$Name`). Supported only for single-statement queries.
 
 **PowerShell -> SQLite Type Mapping:**
 
@@ -116,6 +117,13 @@ $filtered = Invoke-SqliteQuery -Connection $db `
         MinAge = 25
     }
 
+# Multi-statement SQL script in a single call (pzTail)
+$initScript = @"
+    CREATE TABLE Logs (Id INTEGER PRIMARY KEY, Message TEXT);
+    INSERT INTO Logs (Message) VALUES ('System initialized; step 1');
+"@
+Invoke-SqliteQuery -Connection $db -Query $initScript
+
 # Writing binary data (BLOB)
 [byte[]]$fileBytes = [System.IO.File]::ReadAllBytes(".\icon.png")
 Invoke-SqliteQuery -Connection $db `
@@ -125,7 +133,7 @@ Invoke-SqliteQuery -Connection $db `
 
 ---
 
-## Command Reference: Transactions and Bulk Insert
+## Command Reference: Transactions and Data Manipulation
 
 ### 4. `Invoke-SqliteTransaction`
 
@@ -175,9 +183,65 @@ Add-SqliteData -Connection $db -TableName "Users" -Data $batch -OrIgnore
 
 ---
 
+### 6. `Update-SqliteData`
+
+Performs fast batch updates of `[PSCustomObject]` or `[hashtable]` arrays by matching key columns (`-KeyColumns`). Supports pipeline input and reuses a compiled `UPDATE` statement inside a transaction.
+
+**Parameters:**
+
+- `-Connection <SqliteNative.Connection>` _(mandatory)_ — active connection object.
+- `-TableName <String>` _(mandatory)_ — target table name.
+- `-Data <Object[]>` _(mandatory, pipeline)_ — array of objects or dictionaries containing columns to update and key values.
+- `-KeyColumns <String[]>` — array of column names used in the `WHERE` clause (defaults to `@('Id')`).
+
+**Examples:**
+
+```powershell
+# Update rows by default 'Id' key via pipeline
+@(
+    [PSCustomObject]@{ Id = 1; Name = "John Doe"; Role = "Lead" }
+    [PSCustomObject]@{ Id = 2; Name = "Jane Doe"; Role = "Architect" }
+) | Update-SqliteData -Connection $db -TableName "Users"
+
+# Update rows using a composite key
+Update-SqliteData -Connection $db -TableName "OrderItems" -Data $items -KeyColumns @("OrderId", "ProductId")
+```
+
+---
+
+### 7. `Remove-SqliteData`
+
+Deletes rows from a table either in batches by matching key columns from objects/hashtables (`-Data`) or by a SQL filter expression (`-Where`) with parameters.
+
+**Parameters:**
+
+- `-Connection <SqliteNative.Connection>` _(mandatory)_ — active connection object.
+- `-TableName <String>` _(mandatory)_ — target table name.
+- `-Data <Object[]>` _(mandatory in `ByObject` set, pipeline)_ — array of objects or dictionaries containing key column values to delete.
+- `-KeyColumns <String[]>` — array of key column names for the `WHERE` clause (defaults to `@('Id')`).
+- `-Where <String>` _(mandatory in `ByFilter` set)_ — SQL filter condition (without the `WHERE` keyword).
+- `-Parameters <Object[] | IDictionary>` — positional (`?`) or named (`@Name`) parameters for the `-Where` condition.
+
+**Examples:**
+
+```powershell
+# Batch delete by key column via pipeline
+@(
+    @{ Id = 10 }
+    @{ Id = 12 }
+) | Remove-SqliteData -Connection $db -TableName "Users" -KeyColumns "Id"
+
+# Delete rows matching a parameterized WHERE condition
+Remove-SqliteData -Connection $db -TableName "Logs" `
+    -Where "CreatedAt < @Cutoff" `
+    -Parameters @{ Cutoff = "2025-01-01" }
+```
+
+---
+
 ## Command Reference: Schema Management and Introspection
 
-### 6. `New-SqliteTable`
+### 8. `New-SqliteTable`
 
 Declaratively creates a table in two ways: from an explicit column dictionary (`-Columns`) or by automatically inferring structure from a sample object (`-SampleObject`).
 
@@ -209,7 +273,7 @@ $data | Add-SqliteData -Connection $db -TableName "Report"
 
 ---
 
-### 7. `Test-SqliteTable`
+### 9. `Test-SqliteTable`
 
 Checks whether a table with the specified name exists in the database.
 
@@ -230,7 +294,7 @@ if (-not (Test-SqliteTable -Connection $db -TableName "Settings")) {
 
 ---
 
-### 8. `Get-SqliteTableInfo`
+### 10. `Get-SqliteTableInfo`
 
 Returns column metadata for an existing table (wrapper around `PRAGMA table_info`).
 
@@ -268,5 +332,5 @@ A complete demonstration script covering all module functions is available in th
 ## Best Practices
 
 - **Always close connections:** Wrap database operations in a `try { ... } finally { Close-SqliteDatabase -Connection $db }` block so the `.db` file does not remain locked if a script terminates unexpectedly.
-- **Batch writes:** When inserting more than 10–20 rows, use `Add-SqliteData` or wrap your loop in `Invoke-SqliteTransaction` — this speeds up writes by orders of magnitude.
-- **Table and column names:** Schema and data cmdlets (`New-SqliteTable`, `Add-SqliteData`, `Get-SqliteTableInfo`) automatically quote table and column names with double quotes (`"..."`), making spaces, brackets, and special characters safe. When writing raw queries in `Invoke-SqliteQuery`, quote special identifiers manually using double quotes (e.g., `SELECT "User [Name]" FROM "My Table";`).
+- **Batch writes:** When inserting, updating, or deleting more than 10–20 rows, use `Add-SqliteData`, `Update-SqliteData`, or `Remove-SqliteData`, or wrap your loop in `Invoke-SqliteTransaction` — this speeds up writes by orders of magnitude.
+- **Table and column names:** Schema and data cmdlets (`New-SqliteTable`, `Add-SqliteData`, `Update-SqliteData`, `Remove-SqliteData`, `Get-SqliteTableInfo`) automatically quote table and column names with double quotes (`"..."`), making spaces, brackets, and special characters safe. When writing raw queries in `Invoke-SqliteQuery`, quote special identifiers manually using double quotes (e.g., `SELECT "User [Name]" FROM "My Table";`).

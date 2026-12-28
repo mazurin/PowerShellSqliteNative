@@ -24,6 +24,9 @@ public class SQLiteNative {
     [DllImport(DllName, EntryPoint = "sqlite3_prepare_v2", CallingConvention = CallingConvention.Cdecl)]
     public static extern int Prepare(IntPtr db, byte[] sql, int numBytes, out IntPtr stmt, IntPtr pzTail);
 
+    [DllImport(DllName, EntryPoint = "sqlite3_prepare_v2", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int Prepare(IntPtr db, IntPtr sql, int numBytes, out IntPtr stmt, out IntPtr pzTail);
+
     [DllImport(DllName, EntryPoint = "sqlite3_step", CallingConvention = CallingConvention.Cdecl)]
     public static extern int Step(IntPtr stmt);
 
@@ -407,11 +410,12 @@ function Close-SqliteDatabase {
 
 <#
 .SYNOPSIS
-    Выполняет SQL-запрос к базе данных SQLite с поддержкой параметризации.
+    Выполняет один или несколько SQL-запросов к базе данных SQLite с поддержкой параметризации.
 .DESCRIPTION
-    Компилирует и выполняет одиночный SQL-запрос (DDL, DML или SELECT).
+    Компилирует и выполняет одиночный SQL-запрос (DDL, DML или SELECT) либо пакет запросов,
+    разделённых точкой с запятой (через указатель pzTail в sqlite3_prepare_v2).
     Для SELECT-запросов возвращает строки результата в виде объектов PSCustomObject.
-    Поддерживает позиционные параметры (?) для защиты от SQL-инъекций и передачи BLOB.
+    Поддерживает позиционные (?) и именованные (@Name, :Name, $Name) параметры для одиночных запросов.
 .PARAMETER Connection
     Активный объект подключения SqliteNative.Connection.
 .PARAMETER Query
@@ -441,49 +445,95 @@ function Invoke-SqliteQuery {
 
     Assert-SqliteConnection -Connection $Connection
 
-    $stmt = [IntPtr]::Zero
-    $queryBytes = [SQLiteNative]::StringToUTF8($Query)
-    
-    $res = [SQLiteNative]::Prepare($Connection.Handle, $queryBytes, -1, [ref]$stmt, [IntPtr]::Zero)
-    if ($res -ne $SQLITE_OK) {
-        throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка подготовки запроса" -Code $res)
+    $hasParameters = $false
+    if ($null -ne $Parameters) {
+        if ($Parameters -is [System.Collections.IDictionary]) {
+            $hasParameters = ($Parameters.Count -gt 0)
+        }
+        elseif ($Parameters -is [System.Collections.IList] -and -not ($Parameters -is [string]) -and -not (Test-SqliteByteArray -Value $Parameters)) {
+            $hasParameters = ($Parameters.Count -gt 0)
+        }
+        else {
+            $hasParameters = $true
+        }
     }
 
+    $queryBytes = [SQLiteNative]::StringToUTF8($Query)
+    $rawSqlPtr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($queryBytes.Length)
+
     try {
-        Set-SqliteStatementParameters -Statement $stmt -Parameters $Parameters
+        [System.Runtime.InteropServices.Marshal]::Copy($queryBytes, 0, $rawSqlPtr, $queryBytes.Length)
 
-        $colCount = [SQLiteNative]::ColumnCount($stmt)
-        $colNames = @(for ($c = 0; $c -lt $colCount; $c++) {
-            $namePtr = [SQLiteNative]::ColumnName16($stmt, $c)
-            [System.Runtime.InteropServices.Marshal]::PtrToStringUni($namePtr)
-        })
+        $currentPtr = $rawSqlPtr
+        $statementIndex = 0
 
-        while (($stepRes = [SQLiteNative]::Step($stmt)) -eq $SQLITE_ROW) {
-            $row = [ordered]@{}
-            for ($c = 0; $c -lt $colCount; $c++) {
-                $colType = [SQLiteNative]::ColumnType($stmt, $c)
-                $val = switch ($colType) {
-                    1 { [SQLiteNative]::ColumnInt64($stmt, $c) }
-                    2 { [SQLiteNative]::ColumnDouble($stmt, $c) }
-                    3 { [SQLiteNative]::PtrToStringUTF8([SQLiteNative]::ColumnText($stmt, $c)) }
-                    4 { 
-                        $blobPtr = [SQLiteNative]::ColumnBlob($stmt, $c)
-                        $blobLen = [SQLiteNative]::ColumnBytes($stmt, $c)
-                        [SQLiteNative]::PtrToBytes($blobPtr, $blobLen)
-                    }
-                    5 { $null }
-                }
-                $row[$colNames[$c]] = $val
+        while ($currentPtr -ne [IntPtr]::Zero) {
+            if ([System.Runtime.InteropServices.Marshal]::ReadByte($currentPtr) -eq 0) {
+                break
             }
-            [PSCustomObject]$row
-        }
 
-        if ($stepRes -ne $SQLITE_DONE) {
-            throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка выполнения запроса" -Code $stepRes)
+            $stmt = [IntPtr]::Zero
+            $tailPtr = [IntPtr]::Zero
+
+            $res = [SQLiteNative]::Prepare($Connection.Handle, $currentPtr, -1, [ref]$stmt, [ref]$tailPtr)
+            if ($res -ne $SQLITE_OK) {
+                throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка подготовки запроса" -Code $res)
+            }
+
+            # Если в остатке строки были только пробелы или комментарии, SQLite вернёт SQLITE_OK и stmt = IntPtr.Zero
+            if ($stmt -eq [IntPtr]::Zero) {
+                break
+            }
+
+            $statementIndex++
+
+            try {
+                if ($hasParameters) {
+                    if ($statementIndex -gt 1) {
+                        throw "Передача -Parameters не поддерживается при выполнении нескольких SQL-запросов в одной строке."
+                    }
+                    Set-SqliteStatementParameters -Statement $stmt -Parameters $Parameters
+                }
+
+                $colCount = [SQLiteNative]::ColumnCount($stmt)
+                $colNames = @(for ($c = 0; $c -lt $colCount; $c++) {
+                    $namePtr = [SQLiteNative]::ColumnName16($stmt, $c)
+                    [System.Runtime.InteropServices.Marshal]::PtrToStringUni($namePtr)
+                })
+
+                while (($stepRes = [SQLiteNative]::Step($stmt)) -eq $SQLITE_ROW) {
+                    $row = [ordered]@{}
+                    for ($c = 0; $c -lt $colCount; $c++) {
+                        $colType = [SQLiteNative]::ColumnType($stmt, $c)
+                        $val = switch ($colType) {
+                            1 { [SQLiteNative]::ColumnInt64($stmt, $c) }
+                            2 { [SQLiteNative]::ColumnDouble($stmt, $c) }
+                            3 { [SQLiteNative]::PtrToStringUTF8([SQLiteNative]::ColumnText($stmt, $c)) }
+                            4 { 
+                                $blobPtr = [SQLiteNative]::ColumnBlob($stmt, $c)
+                                $blobLen = [SQLiteNative]::ColumnBytes($stmt, $c)
+                                [SQLiteNative]::PtrToBytes($blobPtr, $blobLen)
+                            }
+                            5 { $null }
+                        }
+                        $row[$colNames[$c]] = $val
+                    }
+                    [PSCustomObject]$row
+                }
+
+                if ($stepRes -ne $SQLITE_DONE) {
+                    throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка выполнения запроса" -Code $stepRes)
+                }
+            }
+            finally {
+                [void][SQLiteNative]::Finalize($stmt)
+            }
+
+            $currentPtr = $tailPtr
         }
     }
     finally {
-        [void][SQLiteNative]::Finalize($stmt)
+        [System.Runtime.InteropServices.Marshal]::FreeHGlobal($rawSqlPtr)
     }
 }
 
@@ -642,6 +692,455 @@ function Add-SqliteData {
                 $stepRes = [SQLiteNative]::Step($stmt)
                 if ($stepRes -ne $SQLITE_DONE) {
                     throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка вставки строки" -Code $stepRes)
+                }
+            }
+        }
+        catch {
+            $hasError = $true
+            if ($stmt -ne [IntPtr]::Zero) {
+                [void][SQLiteNative]::Finalize($stmt)
+                $stmt = [IntPtr]::Zero
+            }
+            if ($startedLocalTransaction -and $Connection.InTransaction) {
+                try { Invoke-SqliteQuery -Connection $Connection -Query "ROLLBACK;" } catch {}
+                $Connection.InTransaction = $false
+            }
+            throw $_
+        }
+    }
+
+    end {
+        try {
+            if ($stmt -ne [IntPtr]::Zero) {
+                [void][SQLiteNative]::Finalize($stmt)
+                $stmt = [IntPtr]::Zero
+            }
+            if (-not $hasError -and $startedLocalTransaction -and $Connection.InTransaction) {
+                Invoke-SqliteQuery -Connection $Connection -Query "COMMIT;"
+                $Connection.InTransaction = $false
+            }
+        }
+        catch {
+            if ($startedLocalTransaction -and $Connection.InTransaction) {
+                try { Invoke-SqliteQuery -Connection $Connection -Query "ROLLBACK;" } catch {}
+                $Connection.InTransaction = $false
+            }
+            throw $_
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+    Выполняет один или несколько SQL-запросов к базе данных SQLite с поддержкой параметризации.
+.DESCRIPTION
+    Компилирует и выполняет одиночный SQL-запрос (DDL, DML или SELECT) либо пакет запросов,
+    разделённых точкой с запятой (через указатель pzTail в sqlite3_prepare_v2).
+    Для SELECT-запросов возвращает строки результата в виде объектов PSCustomObject.
+    Поддерживает позиционные (?) и именованные (@Name, :Name, $Name) параметры для одиночных запросов.
+.PARAMETER Connection
+    Активный объект подключения SqliteNative.Connection.
+.PARAMETER Query
+    Текст SQL-запроса или пакета SQL-запросов, разделённых точкой с запятой.
+.PARAMETER Parameters
+    Массив значений для позиционных параметров ('?') или хэш-таблица (@{ Name = "Иван" }) для именованных параметров.
+    Поддерживается только при выполнении одиночного SQL-запроса.
+.EXAMPLE
+    Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Users WHERE Id = ?;" -Parameters @(42)
+.EXAMPLE
+    Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Users WHERE Name = @Name AND Active = :Active;" -Parameters @{
+        Name   = "Иван"
+        Active = 1
+    }
+.OUTPUTS
+    System.Management.Automation.PSCustomObject
+#>
+function Invoke-SqliteQuery {
+    param(
+        [Parameter(Mandatory)]
+        [PSTypeName('SqliteNative.Connection')]$Connection,
+        
+        [Parameter(Mandatory)]
+        [string]$Query,
+        
+        [object]$Parameters = @()
+    )
+
+    Assert-SqliteConnection -Connection $Connection
+
+    $hasParameters = $false
+    if ($null -ne $Parameters) {
+        if ($Parameters -is [System.Collections.IDictionary]) {
+            $hasParameters = ($Parameters.Count -gt 0)
+        }
+        elseif ($Parameters -is [System.Collections.IList] -and -not ($Parameters -is [string]) -and -not (Test-SqliteByteArray -Value $Parameters)) {
+            $hasParameters = ($Parameters.Count -gt 0)
+        }
+        else {
+            $hasParameters = $true
+        }
+    }
+
+    $queryBytes = [SQLiteNative]::StringToUTF8($Query)
+    $rawSqlPtr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($queryBytes.Length)
+
+    try {
+        [System.Runtime.InteropServices.Marshal]::Copy($queryBytes, 0, $rawSqlPtr, $queryBytes.Length)
+
+        $currentPtr = $rawSqlPtr
+        $statementIndex = 0
+
+        while ($currentPtr -ne [IntPtr]::Zero) {
+            if ([System.Runtime.InteropServices.Marshal]::ReadByte($currentPtr) -eq 0) {
+                break
+            }
+
+            $stmt = [IntPtr]::Zero
+            $tailPtr = [IntPtr]::Zero
+
+            $res = [SQLiteNative]::Prepare($Connection.Handle, $currentPtr, -1, [ref]$stmt, [ref]$tailPtr)
+            if ($res -ne $SQLITE_OK) {
+                throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка подготовки запроса" -Code $res)
+            }
+
+            # Если в остатке строки были только пробелы или комментарии, SQLite вернёт SQLITE_OK и stmt = IntPtr.Zero
+            if ($stmt -eq [IntPtr]::Zero) {
+                break
+            }
+
+            $statementIndex++
+
+            try {
+                if ($hasParameters) {
+                    if ($statementIndex -gt 1) {
+                        throw "Передача -Parameters не поддерживается при выполнении нескольких SQL-запросов в одной строке."
+                    }
+                    Set-SqliteStatementParameters -Statement $stmt -Parameters $Parameters
+                }
+
+                $colCount = [SQLiteNative]::ColumnCount($stmt)
+                $colNames = @(for ($c = 0; $c -lt $colCount; $c++) {
+                    $namePtr = [SQLiteNative]::ColumnName16($stmt, $c)
+                    [System.Runtime.InteropServices.Marshal]::PtrToStringUni($namePtr)
+                })
+
+                while (($stepRes = [SQLiteNative]::Step($stmt)) -eq $SQLITE_ROW) {
+                    $row = [ordered]@{}
+                    for ($c = 0; $c -lt $colCount; $c++) {
+                        $colType = [SQLiteNative]::ColumnType($stmt, $c)
+                        $val = switch ($colType) {
+                            1 { [SQLiteNative]::ColumnInt64($stmt, $c) }
+                            2 { [SQLiteNative]::ColumnDouble($stmt, $c) }
+                            3 { [SQLiteNative]::PtrToStringUTF8([SQLiteNative]::ColumnText($stmt, $c)) }
+                            4 { 
+                                $blobPtr = [SQLiteNative]::ColumnBlob($stmt, $c)
+                                $blobLen = [SQLiteNative]::ColumnBytes($stmt, $c)
+                                [SQLiteNative]::PtrToBytes($blobPtr, $blobLen)
+                            }
+                            5 { $null }
+                        }
+                        $row[$colNames[$c]] = $val
+                    }
+                    [PSCustomObject]$row
+                }
+
+                if ($stepRes -ne $SQLITE_DONE) {
+                    throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка выполнения запроса" -Code $stepRes)
+                }
+            }
+            finally {
+                [void][SQLiteNative]::Finalize($stmt)
+            }
+
+            $currentPtr = $tailPtr
+        }
+    }
+    finally {
+        [System.Runtime.InteropServices.Marshal]::FreeHGlobal($rawSqlPtr)
+    }
+}
+
+<#
+.SYNOPSIS
+    Выполняет пакетное обновление записей в таблице SQLite по ключевым столбцам.
+.DESCRIPTION
+    Принимает коллекцию PSCustomObject или словарей (в том числе по конвейеру).
+    Автоматически формирует запрос UPDATE ... SET ... WHERE по указанным ключевым столбцам (-KeyColumns),
+    оборачивает операцию в транзакцию (если не открыта внешняя) и переиспользует скомпилированный sqlite3_stmt.
+.PARAMETER Connection
+    Активный объект подключения SqliteNative.Connection.
+.PARAMETER TableName
+    Имя целевой таблицы в базе данных.
+.PARAMETER Data
+    Массив объектов или хэш-таблиц с обновляемыми полями и значениями ключевых столбцов.
+.PARAMETER KeyColumns
+    Массив имён столбцов, используемых в условии WHERE для поиска обновляемой записи. По умолчанию @('Id').
+.EXAMPLE
+    $updates | Update-SqliteData -Connection $db -TableName "Users" -KeyColumns "Id"
+.EXAMPLE
+    Update-SqliteData -Connection $db -TableName "OrderItems" -Data $items -KeyColumns @("OrderId", "ProductId")
+#>
+function Update-SqliteData {
+    param(
+        [Parameter(Mandatory)]
+        [PSTypeName('SqliteNative.Connection')]$Connection,
+
+        [Parameter(Mandatory)]
+        [string]$TableName,
+
+        [Parameter(Mandatory, ValueFromPipeline)]
+        [AllowEmptyCollection()]
+        [object]$Data,
+
+        [string[]]$KeyColumns = @('Id')
+    )
+
+    begin {
+        Assert-SqliteConnection -Connection $Connection
+
+        if ($null -eq $KeyColumns -or $KeyColumns.Count -eq 0) {
+            throw "Необходимо указать хотя бы один ключевой столбец в параметре -KeyColumns."
+        }
+
+        $stmt = [IntPtr]::Zero
+        $setColumns = $null
+        $resolvedKeyColumns = $null
+        $startedLocalTransaction = $false
+        $hasError = $false
+
+        if (-not $Connection.InTransaction) {
+            Invoke-SqliteQuery -Connection $Connection -Query "BEGIN TRANSACTION;"
+            $Connection.InTransaction = $true
+            $startedLocalTransaction = $true
+        }
+    }
+
+    process {
+        try {
+            foreach ($item in $Data) {
+                if ($null -eq $item) { continue }
+
+                $itemMap = Get-SqliteObjectMap -InputObject $item
+
+                if ($null -eq $setColumns) {
+                    $allKeys = @($itemMap.Keys)
+                    if ($allKeys.Count -eq 0) {
+                        throw "Переданный объект не содержит свойств или ключей для обновления."
+                    }
+
+                    # Сопоставляем имена ключевых столбцов без учёта регистра
+                    $resolvedKeyList = New-Object 'System.Collections.Generic.List[string]'
+                    foreach ($reqKey in $KeyColumns) {
+                        $matchedKey = $allKeys | Where-Object { $_ -eq $reqKey } | Select-Object -First 1
+                        if ($null -eq $matchedKey) {
+                            throw "Ключевой столбец '$reqKey' отсутствует в переданном объекте."
+                        }
+                        $resolvedKeyList.Add($matchedKey)
+                    }
+                    $resolvedKeyColumns = $resolvedKeyList.ToArray()
+
+                    # Выбираем все неключевые столбцы для блока SET
+                    $setList = New-Object 'System.Collections.Generic.List[string]'
+                    foreach ($k in $allKeys) {
+                        if ($resolvedKeyColumns -notcontains $k) {
+                            $setList.Add($k)
+                        }
+                    }
+
+                    if ($setList.Count -eq 0) {
+                        throw "Переданный объект не содержит неключевых столбцов для обновления (блок SET пуст)."
+                    }
+                    $setColumns = $setList.ToArray()
+
+                    $safeTable   = Format-SqliteIdentifier -Name $TableName
+                    $setClause   = ($setColumns | ForEach-Object { "$(Format-SqliteIdentifier -Name $_) = ?" }) -join ", "
+                    $whereClause = ($resolvedKeyColumns | ForEach-Object { "$(Format-SqliteIdentifier -Name $_) = ?" }) -join " AND "
+                    $sql = "UPDATE $safeTable SET $setClause WHERE $whereClause;"
+
+                    $sqlBytes = [SQLiteNative]::StringToUTF8($sql)
+                    $res = [SQLiteNative]::Prepare($Connection.Handle, $sqlBytes, -1, [ref]$stmt, [IntPtr]::Zero)
+                    if ($res -ne $SQLITE_OK) {
+                        throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка подготовки обновления данных" -Code $res)
+                    }
+                }
+
+                $rowValues = New-Object 'System.Collections.Generic.List[object]'
+                foreach ($col in $setColumns) {
+                    $rowValues.Add($itemMap[$col])
+                }
+                foreach ($keyCol in $resolvedKeyColumns) {
+                    $rowValues.Add($itemMap[$keyCol])
+                }
+
+                [void][SQLiteNative]::Reset($stmt)
+                [void][SQLiteNative]::ClearBindings($stmt)
+                Set-SqliteStatementParameters -Statement $stmt -Parameters $rowValues
+
+                $stepRes = [SQLiteNative]::Step($stmt)
+                if ($stepRes -ne $SQLITE_DONE) {
+                    throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка обновления строки" -Code $stepRes)
+                }
+            }
+        }
+        catch {
+            $hasError = $true
+            if ($stmt -ne [IntPtr]::Zero) {
+                [void][SQLiteNative]::Finalize($stmt)
+                $stmt = [IntPtr]::Zero
+            }
+            if ($startedLocalTransaction -and $Connection.InTransaction) {
+                try { Invoke-SqliteQuery -Connection $Connection -Query "ROLLBACK;" } catch {}
+                $Connection.InTransaction = $false
+            }
+            throw $_
+        }
+    }
+
+    end {
+        try {
+            if ($stmt -ne [IntPtr]::Zero) {
+                [void][SQLiteNative]::Finalize($stmt)
+                $stmt = [IntPtr]::Zero
+            }
+            if (-not $hasError -and $startedLocalTransaction -and $Connection.InTransaction) {
+                Invoke-SqliteQuery -Connection $Connection -Query "COMMIT;"
+                $Connection.InTransaction = $false
+            }
+        }
+        catch {
+            if ($startedLocalTransaction -and $Connection.InTransaction) {
+                try { Invoke-SqliteQuery -Connection $Connection -Query "ROLLBACK;" } catch {}
+                $Connection.InTransaction = $false
+            }
+            throw $_
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+    Удаляет записи из таблицы SQLite по ключевым столбцам объектов или по условию WHERE.
+.DESCRIPTION
+    Поддерживает два режима:
+    1) Пакетное удаление по объектам/хэш-таблицам (-Data) с поиском по ключевым столбцам (-KeyColumns).
+    2) Удаление по SQL-условию (-Where) с поддержкой позиционных (?) и именованных (@Name) параметров.
+.PARAMETER Connection
+    Активный объект подключения SqliteNative.Connection.
+.PARAMETER TableName
+    Имя целевой таблицы в базе данных.
+.PARAMETER Data
+    Массив объектов или хэш-таблиц, содержащих значения ключевых столбцов для удаления.
+.PARAMETER KeyColumns
+    Массив имён ключевых столбцов для условия WHERE при удалении по объектам. По умолчанию @('Id').
+.PARAMETER Where
+    SQL-условие фильтрации (без ключевого слова WHERE) для режима удаления по условию.
+.PARAMETER Parameters
+    Позиционные (?) или именованные (@Name) параметры для условия -Where.
+.EXAMPLE
+    $usersToDelete | Remove-SqliteData -Connection $db -TableName "Users" -KeyColumns "Id"
+.EXAMPLE
+    Remove-SqliteData -Connection $db -TableName "Logs" -Where "CreatedAt < @Cutoff" -Parameters @{ Cutoff = "2025-01-01" }
+#>
+function Remove-SqliteData {
+    [CmdletBinding(DefaultParameterSetName = 'ByObject')]
+    param(
+        [Parameter(Mandatory)]
+        [PSTypeName('SqliteNative.Connection')]$Connection,
+
+        [Parameter(Mandatory)]
+        [string]$TableName,
+
+        [Parameter(Mandatory, ValueFromPipeline, ParameterSetName = 'ByObject')]
+        [AllowEmptyCollection()]
+        [object]$Data,
+
+        [Parameter(ParameterSetName = 'ByObject')]
+        [string[]]$KeyColumns = @('Id'),
+
+        [Parameter(Mandatory, ParameterSetName = 'ByFilter')]
+        [string]$Where,
+
+        [Parameter(ParameterSetName = 'ByFilter')]
+        [object]$Parameters = @()
+    )
+
+    begin {
+        Assert-SqliteConnection -Connection $Connection
+
+        $stmt = [IntPtr]::Zero
+        $resolvedKeyColumns = $null
+        $startedLocalTransaction = $false
+        $hasError = $false
+
+        if ($PSCmdlet.ParameterSetName -eq 'ByObject') {
+            if ($null -eq $KeyColumns -or $KeyColumns.Count -eq 0) {
+                throw "Необходимо указать хотя бы один ключевой столбец в параметре -KeyColumns."
+            }
+
+            if (-not $Connection.InTransaction) {
+                Invoke-SqliteQuery -Connection $Connection -Query "BEGIN TRANSACTION;"
+                $Connection.InTransaction = $true
+                $startedLocalTransaction = $true
+            }
+        }
+    }
+
+    process {
+        if ($PSCmdlet.ParameterSetName -eq 'ByFilter') {
+            if ([string]::IsNullOrWhiteSpace($Where)) {
+                throw "Условие -Where не может быть пустым."
+            }
+            $safeTable = Format-SqliteIdentifier -Name $TableName
+            $sql = "DELETE FROM $safeTable WHERE $Where;"
+            Invoke-SqliteQuery -Connection $Connection -Query $sql -Parameters $Parameters
+            return
+        }
+
+        try {
+            foreach ($item in $Data) {
+                if ($null -eq $item) { continue }
+
+                $itemMap = Get-SqliteObjectMap -InputObject $item
+
+                if ($null -eq $resolvedKeyColumns) {
+                    $allKeys = @($itemMap.Keys)
+                    if ($allKeys.Count -eq 0) {
+                        throw "Переданный объект не содержит свойств или ключей."
+                    }
+
+                    $resolvedKeyList = New-Object 'System.Collections.Generic.List[string]'
+                    foreach ($reqKey in $KeyColumns) {
+                        $matchedKey = $allKeys | Where-Object { $_ -eq $reqKey } | Select-Object -First 1
+                        if ($null -eq $matchedKey) {
+                            throw "Ключевой столбец '$reqKey' отсутствует в переданном объекте."
+                        }
+                        $resolvedKeyList.Add($matchedKey)
+                    }
+                    $resolvedKeyColumns = $resolvedKeyList.ToArray()
+
+                    $safeTable   = Format-SqliteIdentifier -Name $TableName
+                    $whereClause = ($resolvedKeyColumns | ForEach-Object { "$(Format-SqliteIdentifier -Name $_) = ?" }) -join " AND "
+                    $sql = "DELETE FROM $safeTable WHERE $whereClause;"
+
+                    $sqlBytes = [SQLiteNative]::StringToUTF8($sql)
+                    $res = [SQLiteNative]::Prepare($Connection.Handle, $sqlBytes, -1, [ref]$stmt, [IntPtr]::Zero)
+                    if ($res -ne $SQLITE_OK) {
+                        throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка подготовки удаления данных" -Code $res)
+                    }
+                }
+
+                $rowValues = New-Object 'System.Collections.Generic.List[object]'
+                foreach ($keyCol in $resolvedKeyColumns) {
+                    $rowValues.Add($itemMap[$keyCol])
+                }
+
+                [void][SQLiteNative]::Reset($stmt)
+                [void][SQLiteNative]::ClearBindings($stmt)
+                Set-SqliteStatementParameters -Statement $stmt -Parameters $rowValues
+
+                $stepRes = [SQLiteNative]::Step($stmt)
+                if ($stepRes -ne $SQLITE_DONE) {
+                    throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка удаления строки" -Code $stepRes)
                 }
             }
         }
@@ -871,4 +1370,4 @@ function New-SqliteTable {
     Invoke-SqliteQuery -Connection $Connection -Query $sql
 }
 
-Export-ModuleMember -Function Open-SqliteDatabase, Close-SqliteDatabase, Invoke-SqliteQuery, Invoke-SqliteTransaction, Add-SqliteData, Test-SqliteTable, Get-SqliteTableInfo, New-SqliteTable
+Export-ModuleMember -Function Open-SqliteDatabase, Close-SqliteDatabase, Invoke-SqliteQuery, Invoke-SqliteTransaction, Add-SqliteData, Update-SqliteData, Remove-SqliteData, Test-SqliteTable, Get-SqliteTableInfo, New-SqliteTable

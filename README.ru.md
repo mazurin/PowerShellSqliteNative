@@ -9,7 +9,8 @@
 - **Нулевые внешние зависимости:** требуется только сам файл `sqlite3.dll`.
 - **Полная поддержка кириллицы:** корректный маршалинг строк в UTF-8 для данных и UTF-16 для имён столбцов.
 - **Безопасность:** встроенная параметризация запросов (`?`, `@Name`, `:Name`, `$Name`) для защиты от SQL-инъекций, автоматическое экранирование идентификаторов (имён таблиц и столбцов со спецсимволами) и корректная обработка всех типов SQLite (`INTEGER`, `REAL`, `TEXT`, `BLOB`, `NULL`).
-- **Высокая производительность:** пакетная вставка данных через конвейер с переиспользованием скомпилированных выражений (`sqlite3_reset`) внутри единой транзакции.
+- **Пакетные SQL-скрипты:** выполнение нескольких SQL-запросов, разделённых точкой с запятой (включая триггеры `BEGIN ... END;` и комментарии), за один вызов через `pzTail`.
+- **Высокая производительность:** пакетная вставка, обновление и удаление данных через конвейер с переиспользованием скомпилированных выражений (`sqlite3_reset`) внутри единой транзакции.
 - **Конкурентный доступ:** поддержка ожидания блокировок (`BusyTimeout`) и режима журналирования `WAL`.
 
 ---
@@ -84,13 +85,13 @@ $db | Close-SqliteDatabase
 
 ### 3. `Invoke-SqliteQuery`
 
-Универсальная функция для выполнения любых SQL-запросов (`CREATE`, `ALTER`, `INSERT`, `UPDATE`, `DELETE`, `SELECT`, `PRAGMA`). Для `SELECT`-запросов возвращает массив объектов `[PSCustomObject]`.
+Универсальная функция для выполнения одиночных SQL-запросов (`CREATE`, `ALTER`, `INSERT`, `UPDATE`, `DELETE`, `SELECT`, `PRAGMA`) и пакетов SQL-инструкций, разделённых точкой с запятой (`pzTail`). Для `SELECT`-запросов возвращает массив объектов `[PSCustomObject]`.
 
 **Параметры:**
 
 - `-Connection <SqliteNative.Connection>` _(обязательный)_ — активный объект подключения.
-- `-Query <String>` _(обязательный)_ — текст SQL-запроса.
-- `-Parameters <Object[] | IDictionary>` — массив позиционных параметров (подставляются вместо символов `?`) или хэш-таблица (`@{ ... }`) для именованных параметров (`@Name`, `:Name`, `$Name`).
+- `-Query <String>` _(обязательный)_ — текст SQL-запроса или многострочного SQL-скрипта.
+- `-Parameters <Object[] | IDictionary>` — массив позиционных параметров (подставляются вместо символов `?`) или хэш-таблица (`@{ ... }`) для именованных параметров (`@Name`, `:Name`, `$Name`). Поддерживается только при выполнении одиночного запроса.
 
 **Соответствие типов PowerShell -> SQLite:**
 
@@ -116,6 +117,13 @@ $filtered = Invoke-SqliteQuery -Connection $db `
         MinAge = 25
     }
 
+# Выполнение пакета SQL-запросов за один вызов (pzTail)
+$initScript = @"
+    CREATE TABLE Logs (Id INTEGER PRIMARY KEY, Message TEXT);
+    INSERT INTO Logs (Message) VALUES ('Система запущена; шаг 1');
+"@
+Invoke-SqliteQuery -Connection $db -Query $initScript
+
 # Запись бинарных данных (BLOB)
 [byte[]]$fileBytes = [System.IO.File]::ReadAllBytes(".\icon.png")
 Invoke-SqliteQuery -Connection $db `
@@ -125,7 +133,7 @@ Invoke-SqliteQuery -Connection $db `
 
 ---
 
-## Справочник функций: Транзакции и массовая вставка
+## Справочник функций: Транзакции и работа с данными
 
 ### 4. `Invoke-SqliteTransaction`
 
@@ -175,9 +183,65 @@ Add-SqliteData -Connection $db -TableName "Users" -Data $batch -OrIgnore
 
 ---
 
+### 6. `Update-SqliteData`
+
+Выполняет быстрое пакетное обновление записей из объектов (`[PSCustomObject]`) или хэш-таблиц (`[hashtable]`) по ключевым столбцам (`-KeyColumns`). Поддерживает конвейер и переиспользует скомпилированный запрос `UPDATE` внутри транзакции.
+
+**Параметры:**
+
+- `-Connection <SqliteNative.Connection>` _(обязательный)_ — активный объект подключения.
+- `-TableName <String>` _(обязательный)_ — имя целевой таблицы.
+- `-Data <Object[]>` _(обязательный, из конвейера)_ — массив объектов или словарей с обновляемыми полями и значениями ключевых столбцов.
+- `-KeyColumns <String[]>` — массив имён столбцов для условия `WHERE` (по умолчанию `@('Id')`).
+
+**Примеры:**
+
+```powershell
+# Обновление записей по ключу Id через конвейер
+@(
+    [PSCustomObject]@{ Id = 1; Name = "Иван Петров"; Role = "Lead" }
+    [PSCustomObject]@{ Id = 2; Name = "Мария Сидорова"; Role = "Architect" }
+) | Update-SqliteData -Connection $db -TableName "Users"
+
+# Обновление по составному ключу
+Update-SqliteData -Connection $db -TableName "OrderItems" -Data $items -KeyColumns @("OrderId", "ProductId")
+```
+
+---
+
+### 7. `Remove-SqliteData`
+
+Удаляет записи из таблицы пакетно по ключевым столбцам объектов (`-Data`) либо по SQL-условию фильтрации (`-Where`) с поддержкой параметров.
+
+**Параметры:**
+
+- `-Connection <SqliteNative.Connection>` _(обязательный)_ — активный объект подключения.
+- `-TableName <String>` _(обязательный)_ — имя целевой таблицы.
+- `-Data <Object[]>` _(обязательный в наборе `ByObject`, из конвейера)_ — массив объектов или словарей со значениями ключевых столбцов для удаления.
+- `-KeyColumns <String[]>` — массив имён ключевых столбцов для условия `WHERE` (по умолчанию `@('Id')`).
+- `-Where <String>` _(обязательный в наборе `ByFilter`)_ — SQL-условие фильтрации (без ключевого слова `WHERE`).
+- `-Parameters <Object[] | IDictionary>` — позиционные (`?`) или именованные (`@Name`) параметры для условия `-Where`.
+
+**Примеры:**
+
+```powershell
+# Пакетное удаление по ключу Id через конвейер
+@(
+    @{ Id = 10 }
+    @{ Id = 12 }
+) | Remove-SqliteData -Connection $db -TableName "Users" -KeyColumns "Id"
+
+# Удаление строк по параметризованному условию WHERE
+Remove-SqliteData -Connection $db -TableName "Logs" `
+    -Where "CreatedAt < @Cutoff" `
+    -Parameters @{ Cutoff = "2025-01-01" }
+```
+
+---
+
 ## Справочник функций: Управление схемой и интроспекция
 
-### 6. `New-SqliteTable`
+### 8. `New-SqliteTable`
 
 Декларативно создаёт таблицу двумя способами: по явному словарю столбцов (`-Columns`) либо автоматически определяя структуру по образцу объекта (`-SampleObject`).
 
@@ -209,7 +273,7 @@ $data | Add-SqliteData -Connection $db -TableName "Report"
 
 ---
 
-### 7. `Test-SqliteTable`
+### 9. `Test-SqliteTable`
 
 Проверяет существование таблицы с указанным именем в базе данных.
 
@@ -230,7 +294,7 @@ if (-not (Test-SqliteTable -Connection $db -TableName "Settings")) {
 
 ---
 
-### 8. `Get-SqliteTableInfo`
+### 10. `Get-SqliteTableInfo`
 
 Возвращает метаданные о столбцах существующей таблицы (обёртка над `PRAGMA table_info`).
 
@@ -268,5 +332,5 @@ Invoke-Pester .\Tests\SqliteNative.Tests.ps1
 ## Рекомендации по эксплуатации
 
 - **Всегда закрывайте соединение:** оборачивайте работу с базой в блок `try { ... } finally { Close-SqliteDatabase -Connection $db }`, чтобы файл `.db` не оставался заблокированным при аварийном завершении скрипта.
-- **Пакетная запись:** при вставке более 10–20 строк используйте `Add-SqliteData` или оборачивайте цикл в `Invoke-SqliteTransaction` — это ускоряет запись в десятки раз.
-- **Имена таблиц и столбцов:** функции управления схемой и данными (`New-SqliteTable`, `Add-SqliteData`, `Get-SqliteTableInfo`) автоматически экранируют имена таблиц и столбцов двойными кавычками (`"..."`), поэтому пробелы, скобки и спецсимволы в них безопасны. При написании ручных запросов в `Invoke-SqliteQuery` экранируйте такие имена самостоятельно двойными кавычками (например, `SELECT "User [Name]" FROM "My Table";`).
+- **Пакетные операции:** при вставке, обновлении или удалении более 10–20 строк используйте `Add-SqliteData`, `Update-SqliteData`, `Remove-SqliteData` или оборачивайте цикл в `Invoke-SqliteTransaction` — это ускоряет работу в десятки раз.
+- **Имена таблиц и столбцов:** функции управления схемой и данными (`New-SqliteTable`, `Add-SqliteData`, `Update-SqliteData`, `Remove-SqliteData`, `Get-SqliteTableInfo`) автоматически экранируют имена таблиц и столбцов двойными кавычками (`"..."`), поэтому пробелы, скобки и спецсимволы в них безопасны. При написании ручных запросов в `Invoke-SqliteQuery` экранируйте такие имена самостоятельно двойными кавычками (например, `SELECT "User [Name]" FROM "My Table";`).
