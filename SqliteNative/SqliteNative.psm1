@@ -111,6 +111,91 @@ $SQLITE_OK   = 0
 $SQLITE_ROW  = 100
 $SQLITE_DONE = 101
 
+function Test-SqliteByteArray {
+    param([object]$Value)
+
+    if ($null -eq $Value -or -not $Value.GetType().IsArray) {
+        return $false
+    }
+
+    $elemType = $Value.GetType().GetElementType().FullName
+    if ($elemType -eq 'System.Byte') {
+        return $true
+    }
+
+    if ($elemType -eq 'System.Object') {
+        if ($Value.Length -eq 0) { return $false }
+        foreach ($item in $Value) {
+            if (-not ($item -is [byte])) {
+                return $false
+            }
+        }
+        return $true
+    }
+
+    return $false
+}
+
+function Format-SqliteIdentifier {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    return '"' + $Name.Replace('"', '""') + '"'
+}
+
+function Assert-SqliteConnection {
+    param(
+        [Parameter(Mandatory)]
+        [PSTypeName('SqliteNative.Connection')]$Connection
+    )
+
+    if (-not $Connection.IsOpen -or $Connection.Handle -eq [IntPtr]::Zero) {
+        throw "Подключение к базе данных закрыто или недействительно."
+    }
+}
+
+function New-SqliteException {
+    param(
+        [Parameter(Mandatory)]
+        [IntPtr]$Handle,
+
+        [Parameter(Mandatory)]
+        [string]$Message,
+
+        [Parameter(Mandatory)]
+        [int]$Code
+    )
+
+    $err = [SQLiteNative]::PtrToStringUTF8([SQLiteNative]::ErrMsg($Handle))
+    return (New-Object System.Management.Automation.RuntimeException("${Message} (${Code}): ${err}"))
+}
+
+function Get-SqliteObjectMap {
+    param(
+        [Parameter(Mandatory)]
+        [object]$InputObject
+    )
+
+    $map = [ordered]@{}
+
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        foreach ($key in $InputObject.Keys) {
+            $map[$key.ToString()] = $InputObject[$key]
+        }
+    }
+    else {
+        foreach ($prop in $InputObject.PSObject.Properties) {
+            if ($prop.IsGettable) {
+                $map[$prop.Name] = $prop.Value
+            }
+        }
+    }
+
+    return $map
+}
+
 function Set-SqliteStatementParameters {
     param(
         [IntPtr]$Statement,
@@ -139,9 +224,18 @@ function Set-SqliteStatementParameters {
         
         if ($null -eq $val) {
             [void][SQLiteNative]::BindNull($Statement, $idx)
-        } 
-        elseif ($val.GetType().IsArray -and $val.GetType().GetElementType().FullName -eq 'System.Byte') {
-            [void][SQLiteNative]::BindBlob($Statement, $idx, $val, $val.Length, [IntPtr](-1))
+        }
+        elseif (Test-SqliteByteArray -Value $val) {
+            if ($val.GetType().GetElementType().FullName -eq 'System.Byte') {
+                [void][SQLiteNative]::BindBlob($Statement, $idx, $val, $val.Length, [IntPtr](-1))
+            }
+            else {
+                $byteArr = [System.Array]::CreateInstance([byte], $val.Length)
+                for ($b = 0; $b -lt $val.Length; $b++) {
+                    $byteArr[$b] = [byte]$val[$b]
+                }
+                [void][SQLiteNative]::BindBlob($Statement, $idx, $byteArr, $byteArr.Length, [IntPtr](-1))
+            }
         }
         elseif ($val.GetType().IsArray -and $val.GetType().GetElementType().FullName -eq 'System.Object') {
             # Если PowerShell превратил byte[] в Object[] при передаче через свойства PSCustomObject
@@ -289,17 +383,14 @@ function Invoke-SqliteQuery {
         [object]$Parameters = @()
     )
 
-    if (-not $Connection.IsOpen -or $Connection.Handle -eq [IntPtr]::Zero) {
-        throw "Подключение к базе данных закрыто или недействительно."
-    }
+    Assert-SqliteConnection -Connection $Connection
 
     $stmt = [IntPtr]::Zero
     $queryBytes = [SQLiteNative]::StringToUTF8($Query)
     
     $res = [SQLiteNative]::Prepare($Connection.Handle, $queryBytes, -1, [ref]$stmt, [IntPtr]::Zero)
     if ($res -ne $SQLITE_OK) {
-        $err = [SQLiteNative]::PtrToStringUTF8([SQLiteNative]::ErrMsg($Connection.Handle))
-        throw "Ошибка подготовки запроса ($res): $err"
+        throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка подготовки запроса" -Code $res)
     }
 
     try {
@@ -332,8 +423,7 @@ function Invoke-SqliteQuery {
         }
 
         if ($stepRes -ne $SQLITE_DONE) {
-            $err = [SQLiteNative]::PtrToStringUTF8([SQLiteNative]::ErrMsg($Connection.Handle))
-            throw "Ошибка выполнения запроса ($stepRes): $err"
+            throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка выполнения запроса" -Code $stepRes)
         }
     }
     finally {
@@ -371,9 +461,7 @@ function Invoke-SqliteTransaction {
         [scriptblock]$ScriptBlock
     )
 
-    if (-not $Connection.IsOpen -or $Connection.Handle -eq [IntPtr]::Zero) {
-        throw "Подключение к базе данных закрыто или недействительно."
-    }
+    Assert-SqliteConnection -Connection $Connection
 
     if ($Connection.InTransaction) {
         throw "Транзакция для данного подключения уже активна. Вложенные транзакции не поддерживаются."
@@ -431,6 +519,7 @@ function Add-SqliteData {
         [string]$TableName,
 
         [Parameter(Mandatory, ValueFromPipeline)]
+        [AllowEmptyCollection()]
         [object]$Data,
 
         [switch]$OrIgnore,
@@ -438,9 +527,7 @@ function Add-SqliteData {
     )
 
     begin {
-        if (-not $Connection.IsOpen -or $Connection.Handle -eq [IntPtr]::Zero) {
-            throw "Подключение к базе данных закрыто или недействительно."
-        }
+        Assert-SqliteConnection -Connection $Connection
 
         if ($OrIgnore -and $OrReplace) {
             throw "Нельзя одновременно указать -OrIgnore и -OrReplace."
@@ -449,6 +536,7 @@ function Add-SqliteData {
         $stmt = [IntPtr]::Zero
         $columns = $null
         $startedLocalTransaction = $false
+        $hasError = $false
 
         if (-not $Connection.InTransaction) {
             Invoke-SqliteQuery -Connection $Connection -Query "BEGIN TRANSACTION;"
@@ -458,52 +546,60 @@ function Add-SqliteData {
     }
 
     process {
-        foreach ($item in $Data) {
-            if ($null -eq $item) { continue }
+        try {
+            foreach ($item in $Data) {
+                if ($null -eq $item) { continue }
 
-            if ($null -eq $columns) {
-                if ($item -is [System.Collections.IDictionary]) {
-                    $columns = @($item.Keys)
+                $itemMap = Get-SqliteObjectMap -InputObject $item
+
+                if ($null -eq $columns) {
+                    $columns = @($itemMap.Keys)
+                    if ($columns.Count -eq 0) {
+                        throw "Переданный объект не содержит свойств или ключей для вставки."
+                    }
+
+                    $insertModifier = ""
+                    if ($OrIgnore)  { $insertModifier = "OR IGNORE " }
+                    if ($OrReplace) { $insertModifier = "OR REPLACE " }
+
+                    $safeTable    = Format-SqliteIdentifier -Name $TableName
+                    $escapedCols  = ($columns | ForEach-Object { Format-SqliteIdentifier -Name $_ }) -join ", "
+                    $placeholders = (@("?") * $columns.Count) -join ", "
+                    $sql = "INSERT ${insertModifier}INTO $safeTable ($escapedCols) VALUES ($placeholders);"
+
+                    $sqlBytes = [SQLiteNative]::StringToUTF8($sql)
+                    $res = [SQLiteNative]::Prepare($Connection.Handle, $sqlBytes, -1, [ref]$stmt, [IntPtr]::Zero)
+                    if ($res -ne $SQLITE_OK) {
+                        throw (New-SqliteException  -Handle $Connection.Handle -Message "Ошибка подготовки массовой вставки" -Code $res)
+                    }
                 }
-                else {
-                    $columns = @($item.PSObject.Properties | Where-Object { $_.IsGettable } | Select-Object -ExpandProperty Name)
+
+                $rowValues = New-Object 'System.Collections.Generic.List[object]'
+                foreach ($col in $columns) {
+                    $rowValues.Add($itemMap[$col])
                 }
 
-                if ($columns.Count -eq 0) {
-                    throw "Переданный объект не содержит свойств или ключей для вставки."
-                }
+                [void][SQLiteNative]::Reset($stmt)
+                [void][SQLiteNative]::ClearBindings($stmt)
+                Set-SqliteStatementParameters -Statement $stmt -Parameters $rowValues
 
-                $insertModifier = ""
-                if ($OrIgnore)  { $insertModifier = "OR IGNORE " }
-                if ($OrReplace) { $insertModifier = "OR REPLACE " }
-
-                $escapedCols = ($columns | ForEach-Object { "[$_]" }) -join ", "
-                $placeholders = (@("?") * $columns.Count) -join ", "
-                $sql = "INSERT ${insertModifier}INTO [$TableName] ($escapedCols) VALUES ($placeholders);"
-
-                $sqlBytes = [SQLiteNative]::StringToUTF8($sql)
-                $res = [SQLiteNative]::Prepare($Connection.Handle, $sqlBytes, -1, [ref]$stmt, [IntPtr]::Zero)
-                if ($res -ne $SQLITE_OK) {
-                    $err = [SQLiteNative]::PtrToStringUTF8([SQLiteNative]::ErrMsg($Connection.Handle))
-                    throw "Ошибка подготовки массовой вставки ($res): $err"
+                $stepRes = [SQLiteNative]::Step($stmt)
+                if ($stepRes -ne $SQLITE_DONE) {
+                    throw (New-SqliteException -Handle $Connection.Handle -Message "Ошибка вставки строки" -Code $stepRes)
                 }
             }
-
-            $rowValues = New-Object 'System.Collections.Generic.List[object]'
-            foreach ($col in $columns) {
-                $val = if ($item -is [System.Collections.IDictionary]) { $item[$col] } else { $item.$col }
-                $rowValues.Add($val)
+        }
+        catch {
+            $hasError = $true
+            if ($stmt -ne [IntPtr]::Zero) {
+                [void][SQLiteNative]::Finalize($stmt)
+                $stmt = [IntPtr]::Zero
             }
-
-            [void][SQLiteNative]::Reset($stmt)
-            [void][SQLiteNative]::ClearBindings($stmt)
-            Set-SqliteStatementParameters -Statement $stmt -Parameters $rowValues
-
-            $stepRes = [SQLiteNative]::Step($stmt)
-            if ($stepRes -ne $SQLITE_DONE) {
-                $err = [SQLiteNative]::PtrToStringUTF8([SQLiteNative]::ErrMsg($Connection.Handle))
-                throw "Ошибка вставки строки ($stepRes): $err"
+            if ($startedLocalTransaction -and $Connection.InTransaction) {
+                try { Invoke-SqliteQuery -Connection $Connection -Query "ROLLBACK;" } catch {}
+                $Connection.InTransaction = $false
             }
+            throw $_
         }
     }
 
@@ -511,8 +607,9 @@ function Add-SqliteData {
         try {
             if ($stmt -ne [IntPtr]::Zero) {
                 [void][SQLiteNative]::Finalize($stmt)
+                $stmt = [IntPtr]::Zero
             }
-            if ($startedLocalTransaction -and $Connection.InTransaction) {
+            if (-not $hasError -and $startedLocalTransaction -and $Connection.InTransaction) {
                 Invoke-SqliteQuery -Connection $Connection -Query "COMMIT;"
                 $Connection.InTransaction = $false
             }
@@ -592,8 +689,8 @@ function Get-SqliteTableInfo {
     }
 
     # Экранируем закрывающую скобку на случай спецсимволов в имени таблицы
-    $safeName = $TableName.Replace("]", "]]")
-    $rawInfo = @(Invoke-SqliteQuery -Connection $Connection -Query "PRAGMA table_info([$safeName]);")
+    $safeName = Format-SqliteIdentifier -Name $TableName
+    $rawInfo  = @(Invoke-SqliteQuery -Connection $Connection -Query "PRAGMA table_info($safeName);")
 
     foreach ($col in $rawInfo) {
         [PSCustomObject]@{
@@ -665,27 +762,22 @@ function New-SqliteTable {
             throw "Словарь колонок -Columns не может быть пустым."
         }
         foreach ($key in $Columns.Keys) {
-            $safeCol = $key.ToString().Replace("]", "]]")
+            $safeCol = Format-SqliteIdentifier -Name $key
             $typeDef = $Columns[$key].ToString().Trim()
-            $colDefinitions.Add("[$safeCol] $typeDef")
+            $colDefinitions.Add("$safeCol $typeDef")
         }
     }
     else {
         # Автоматический маппинг свойств SampleObject в типы SQLite
-        if ($SampleObject -is [System.Collections.IDictionary]) {
-            $propNames = @($SampleObject.Keys)
-        }
-        else {
-            $propNames = @($SampleObject.PSObject.Properties | Where-Object { $_.IsGettable } | Select-Object -ExpandProperty Name)
-        }
+        $sampleMap = Get-SqliteObjectMap -InputObject $SampleObject
 
-        if ($propNames.Count -eq 0) {
+        if ($sampleMap.Count -eq 0) {
             throw "Объект-образец не содержит свойств или ключей."
         }
 
-        foreach ($name in $propNames) {
-            $val = if ($SampleObject -is [System.Collections.IDictionary]) { $SampleObject[$name] } else { $SampleObject.$name }
-            $safeCol = $name.Replace("]", "]]")
+        foreach ($name in $sampleMap.Keys) {
+            $val = $sampleMap[$name]
+            $safeCol = Format-SqliteIdentifier -Name $name
 
             # Определяем тип SQLite по типу значения .NET
             $sqlType = "TEXT"
@@ -694,7 +786,7 @@ function New-SqliteTable {
                     $val = $val.BaseObject
                 }
 
-                if ($val.GetType().IsArray -and ($val.GetType().GetElementType().FullName -eq 'System.Byte' -or $val.GetType().GetElementType().FullName -eq 'System.Object')) {
+                if (Test-SqliteByteArray -Value $val) {
                     $sqlType = "BLOB"
                 }
                 elseif ($val -is [int] -or $val -is [long] -or $val -is [bool]) {
@@ -702,23 +794,23 @@ function New-SqliteTable {
                 }
                 elseif ($val -is [double] -or $val -is [float] -or $val -is [decimal]) {
                     $sqlType = "REAL"
-                }
+                }            
             }
 
             if ($PrimaryKey -and $name -eq $PrimaryKey) {
                 $pkClause = if ($AutoIncrement -and $sqlType -eq "INTEGER") { "PRIMARY KEY AUTOINCREMENT" } else { "PRIMARY KEY" }
-                $colDefinitions.Add("[$safeCol] $sqlType $pkClause")
+                $colDefinitions.Add("$safeCol $sqlType $pkClause") 
             }
             else {
-                $colDefinitions.Add("[$safeCol] $sqlType")
+                $colDefinitions.Add("$safeCol $sqlType") 
             }
         }
     }
 
     $existsClause = if ($IfNotExists) { "IF NOT EXISTS " } else { "" }
-    $safeTable = $TableName.Replace("]", "]]")
+    $safeTable = Format-SqliteIdentifier -Name $TableName
     $body = $colDefinitions -join ", "
-    $sql = "CREATE TABLE ${existsClause}[$safeTable] ($body);"
+    $sql = "CREATE TABLE ${existsClause}$safeTable ($body);"
 
     Invoke-SqliteQuery -Connection $Connection -Query $sql
 }

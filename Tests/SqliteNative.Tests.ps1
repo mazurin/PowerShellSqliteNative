@@ -426,5 +426,121 @@ Describe "Тестирование модуля SqliteNative (PowerShell 5.1)" {
             }
         }
     }
+
+    Context "Регрессионные тесты и граничные сценарии (патчи стабильности)" {
+        $db = $null
+        BeforeEach { $db = Open-SqliteDatabase -Path ":memory:" }
+        AfterEach  { if ($db -and $db.IsOpen) { Close-SqliteDatabase -Connection $db } }
+
+        It "Close-SqliteDatabase должен поддерживать передачу соединения по конвейеру" {
+            $pipeDb = Open-SqliteDatabase -Path ":memory:"
+            $pipeDb | Close-SqliteDatabase
+            $pipeDb.IsOpen | Should Be $false
+            $pipeDb.Handle | Should Be ([IntPtr]::Zero)
+        }
+
+        It "Add-SqliteData должен откатывать транзакцию, сбрасывать InTransaction и освобождать stmt при ошибке вставки" {
+            New-SqliteTable -Connection $db -TableName "StrictUsers" -Columns ([ordered]@{
+                Id   = "INTEGER PRIMARY KEY"
+                Name = "TEXT NOT NULL"
+            })
+
+            $badBatch = @(
+                @{ Id = 1; Name = "Валидный пользователь" }
+                @{ Id = 2; Name = $null } # Нарушение NOT NULL в середине пакета
+            )
+
+            { Add-SqliteData -Connection $db -TableName "StrictUsers" -Data $badBatch } | Should Throw
+
+            # Проверяем, что транзакция откатилась и флаг сброшен
+            $db.InTransaction | Should Be $false
+            $count = (Invoke-SqliteQuery -Connection $db -Query "SELECT COUNT(*) AS Cnt FROM StrictUsers;").Cnt
+            $count | Should Be 0
+
+            # Проверяем, что соединение осталось рабочим и допускает новые транзакции
+            {
+                Invoke-SqliteTransaction -Connection $db -ScriptBlock {
+                    @{ Id = 10; Name = "После сбоя" } | Add-SqliteData -Connection $db -TableName "StrictUsers"
+                }
+            } | Should Not Throw
+        }
+
+        It "Add-SqliteData должен поддерживать -OrReplace для перезаписи конфликтующих строк" {
+            New-SqliteTable -Connection $db -TableName "Config" -Columns ([ordered]@{
+                Key   = "TEXT PRIMARY KEY"
+                Value = "TEXT"
+            })
+
+            Add-SqliteData -Connection $db -TableName "Config" -Data @(
+                @{ Key = "Theme"; Value = "Light" }
+            )
+
+            Add-SqliteData -Connection $db -TableName "Config" -OrReplace -Data @(
+                @{ Key = "Theme"; Value = "Dark" }
+                @{ Key = "Lang";  Value = "RU" }
+            )
+
+            $rows = @(Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Config ORDER BY Key;")
+            $rows.Count | Should Be 2
+            ($rows | Where-Object Key -eq "Theme").Value | Should Be "Dark"
+        }
+
+        It "Add-SqliteData должен корректно обрабатывать пустые коллекции без ошибок" {
+            New-SqliteTable -Connection $db -TableName "EmptyTest" -Columns @{ Id = "INTEGER" }
+
+            $empty = @()
+            { Add-SqliteData -Connection $db -TableName "EmptyTest" -Data $empty } | Should Not Throw
+            { $empty | Add-SqliteData -Connection $db -TableName "EmptyTest" } | Should Not Throw
+            $db.InTransaction | Should Be $false
+        }
+
+        It "Все функции должны корректно работать со спецсимволами и скобками в именах таблиц и столбцов" {
+            $trickyTable = "Data [v1.0] - Test"
+            $trickyCol   = "User [Name]"
+
+            New-SqliteTable -Connection $db -TableName $trickyTable -Columns ([ordered]@{
+                Id         = "INTEGER PRIMARY KEY"
+                $trickyCol = "TEXT"
+            })
+
+            Test-SqliteTable -Connection $db -TableName $trickyTable | Should Be $true
+
+            $info = @(Get-SqliteTableInfo -Connection $db -TableName $trickyTable)
+            $info[1].Name | Should Be $trickyCol
+
+            Add-SqliteData -Connection $db -TableName $trickyTable -Data @(
+                @{ Id = 1; $trickyCol = "Иван" }
+            )
+
+            $res = Invoke-SqliteQuery -Connection $db -Query 'SELECT "User [Name]" AS UName FROM "Data [v1.0] - Test";'
+            $res.UName | Should Be "Иван"
+        }
+
+        It "New-SqliteTable не должен принимать обычные строковые массивы за BLOB и должен поддерживать [ordered]@{}" {
+            $sample = [ordered]@{
+                NullField = $null
+                TagsArray = @("tag1", "tag2")
+                RawBytes  = [System.Text.Encoding]::ASCII.GetBytes("OK")
+            }
+
+            New-SqliteTable -Connection $db -TableName "TypeCheck" -SampleObject $sample
+
+            $info = @(Get-SqliteTableInfo -Connection $db -TableName "TypeCheck")
+            ($info | Where-Object Name -eq "NullField").Type | Should Be "TEXT"
+            ($info | Where-Object Name -eq "TagsArray").Type | Should Be "TEXT"
+            ($info | Where-Object Name -eq "RawBytes").Type  | Should Be "BLOB"
+        }
+
+        It "Invoke-SqliteTransaction должен запрещать вложенные транзакции" {
+            {
+                Invoke-SqliteTransaction -Connection $db -ScriptBlock {
+                    Invoke-SqliteTransaction -Connection $db -ScriptBlock {
+                        Invoke-SqliteQuery -Connection $db -Query "SELECT 1;"
+                    }
+                }
+            } | Should Throw
+            $db.InTransaction | Should Be $false
+        }
+    }
 }
 
