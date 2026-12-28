@@ -118,6 +118,19 @@ Invoke-SqliteQuery -Connection $db `
     -Parameters @("icon.png", (,$fileBytes))
 ```
 
+**Именованные параметры (`@Name`, `:Name`, `$Name`)**
+
+Помимо позиционных параметров (`?`), функция `Invoke-SqliteQuery` поддерживает передачу хэш-таблицы (`@{ ... }`) для именованных плейсхолдеров. Префикс (`@`, `:` или `$`) в ключах словаря можно не указывать — модуль определит его автоматически:
+
+```powershell
+Invoke-SqliteQuery -Connection \$db `
+    -Query "SELECT * FROM Users WHERE Name = @Name AND Age >= :MinAge;" `
+    -Parameters @{
+        Name   = "Иван"
+        MinAge = 25
+    }
+```
+
 ## Справочник функций: Транзакции и массовая вставка
 
 ### 4. `Invoke-SqliteTransaction`

@@ -43,6 +43,15 @@ try {
     Invoke-SqliteQuery -Connection $db -Query "UPDATE Departments SET Name = ? WHERE Name = ?;" `
         -Parameters @("Отдел разработки ПО", "Разработка")
 
+    # Пример использования именованных параметров (@Name, :Name)
+    $foundUsers = Invoke-SqliteQuery -Connection $db `
+        -Query "SELECT * FROM Users WHERE Name = @UserName AND Active = :IsActive;" `
+        -Parameters @{
+            UserName = "Иван"
+            IsActive = 1
+        }
+    $foundUsers | Format-Table -AutoSize
+
     # Выборка данных
     $depts = Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Departments ORDER BY Id;"
     $depts | Format-Table -AutoSize

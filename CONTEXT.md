@@ -29,7 +29,7 @@ SqliteNative/                  # Корень Git-репозитория (акт
 
 1. `Open-SqliteDatabase`: открывает/создаёт БД (файл или `:memory:`), настраивает `sqlite3_busy_timeout` (по умолчанию 5000 мс) и режим `PRAGMA journal_mode=WAL` (`-EnableWal`). Возвращает типизированный `[PSCustomObject]` с именем типа `SqliteNative.Connection` (свойства: `Handle`, `Path`, `IsOpen`, `InTransaction`).
 2. `Close-SqliteDatabase`: закрывает соединение (поддерживает конвейер `ValueFromPipeline`), сбрасывает `Handle` и флаги.
-3. `Invoke-SqliteQuery`: выполняет одиночный SQL-запрос (`DDL`, `DML`, `SELECT`, `PRAGMA`) с позиционными параметрами (`?`). Возвращает `[PSCustomObject]` для выборок.
+3. Invoke-SqliteQuery : выполняет одиночный SQL-запрос ( DDL , DML , SELECT , PRAGMA ) с поддержкой как позиционных параметров ( ? — передаётся массив или скаляр), так и именованных параметров ( @Name , :Name , $Name — передаётся [IDictionary] через sqlite3_bind_parameter_index ). Возвращает [PSCustomObject] для выборок.
 4. `Invoke-SqliteTransaction`: принимает `[scriptblock]`, открывает `BEGIN TRANSACTION`, делает `COMMIT` при успехе или гарантированный `ROLLBACK` при любой ошибке. Отслеживает флаг `$Connection.InTransaction` и запрещает вложенные транзакции.
 5. `Add-SqliteData`: быстрая пакетная вставка массива `[PSCustomObject]` или `[IDictionary]` (поддерживает конвейер `ValueFromPipeline` и `[AllowEmptyCollection()]`, ключи `-OrIgnore` и `-OrReplace`). Оборачивает вставку в локальную транзакцию (если не открыта внешняя), переиспользует скомпилированный `sqlite3_stmt` через `sqlite3_reset` + `sqlite3_clear_bindings` и гарантированно освобождает `stmt` и делает `ROLLBACK` при ошибке в блоке `process`.
 6. `New-SqliteTable`: создаёт таблицу декларативно по словарю `-Columns` (`@{ Col = "TYPE" }`) или автоматически по образцу объекта `-SampleObject` (с автоопределением типов SQLite и поддержкой `-PrimaryKey`, `-AutoIncrement`, `-IfNotExists`).
@@ -43,6 +43,7 @@ SqliteNative/                  # Корень Git-репозитория (акт
 - `Assert-SqliteConnection`: валидация активности соединения (`IsOpen` и `Handle`).
 - `New-SqliteException`: формирование `RuntimeException` с текстом из `sqlite3_errmsg`.
 - `Get-SqliteObjectMap`: унифицированное извлечение ключей и значений из `[IDictionary]` и `[PSCustomObject]`.
+- `Set-SqliteSingleParameter` / `Set-SqliteStatementParameters` : привязка значений (`NULL`, `BLOB`, `Int64`, `Double`, `Text`) по индексу, разрешение имён параметров через `sqlite3_bind_parameter_index` и защита от авто-распаковки массивов PowerShell 5.1.
 
 ## 4. Критические технические решения и обойдённые баги PowerShell 5.1
 
@@ -68,9 +69,11 @@ SqliteNative/                  # Корень Git-репозитория (акт
    - Перед вызовом `Add-Type` стоит проверка `if (-not ([System.Management.Automation.PSTypeName]'SQLiteNative').Type)`. При изменении C#-кода в `SqliteNative.psm1` требуется перезапуск процесса PowerShell для выгрузки старого класса из памяти.
 9. **Ограничение рендеринга при генерации кода в чате:**
    - В примерах и коде избегать написания пустых пар квадратных скобок подряд в тексте, либо использовать Reflection (`IsArray`, `GetElementType().FullName`, `[System.Array]::CreateInstance`), чтобы при копировании кода из интерфейса не терялись символы массива.
+10. **Особенности распаковки массивов и строк в PS 5.1 при типе `[object]`:**
+    - В PowerShell `[string]` реализует `System.Collections.IList`, поэтому при проверке позиционных параметров обязательно исключать `-not ($Parameters -is [string])`, иначе строка итерируется посимвольно.
+    - Присваивание массива через конструкцию `$x = if (...) { @($val) }` пропускает результат через конвейер и автоматически разворачивает 1-элементный массив обратно в скаляр (вплоть до индексации первого символа строки). Ветвление для коллекций и одиночных значений выполняется напрямую без промежуточного оборачивания в `@(...)`.
 
 ## 5. Потенциальные точки развития (Backlog)
 
-- Поддержка именованных параметров в `Invoke-SqliteQuery` (передача `[hashtable]` вида `@{ Name = "Иван" }` для запросов с `@Name` / `:Name` через `sqlite3_bind_parameter_index`).
 - Поддержка выполнения нескольких SQL-запросов в одной строке через цикл по указателю `pzTail` в `sqlite3_prepare_v2`.
 - Командлеты `Update-SqliteData` / `Remove-SqliteData` по ключу (с использованием готовых хелперов `Format-SqliteIdentifier`, `Get-SqliteObjectMap`, `Assert-SqliteConnection` и `New-SqliteException`).

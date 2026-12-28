@@ -542,5 +542,80 @@ Describe "Тестирование модуля SqliteNative (PowerShell 5.1)" {
             $db.InTransaction | Should Be $false
         }
     }
+
+    Context "Именованные параметры (@Name, :Name, `$Name)" {
+        $db = $null
+        BeforeEach {
+            $db = Open-SqliteDatabase -Path ":memory:"
+            Invoke-SqliteQuery -Connection $db -Query @"
+                CREATE TABLE NamedTest (
+                    Id INTEGER PRIMARY KEY,
+                    Name TEXT,
+                    Score REAL,
+                    RawBlob BLOB
+                );
+"@
+        }
+        AfterEach {
+            if ($db -and $db.IsOpen) {
+                Close-SqliteDatabase -Connection $db
+            }
+        }
+
+        It "Должен поддерживать именованные параметры с префиксами @, : и `$ без указания префикса в ключе словаря" {
+            [byte[]]$blob = @(0xAA, 0xBB, 0xCC)
+
+            Invoke-SqliteQuery -Connection $db `
+                -Query "INSERT INTO NamedTest (Id, Name, Score, RawBlob) VALUES (@Id, :Name, `$Score, @Blob);" `
+                -Parameters @{
+                    Id    = 1
+                    Name  = "Елена"
+                    Score = 98.5
+                    Blob  = $blob
+                }
+
+            $res = Invoke-SqliteQuery -Connection $db `
+                -Query "SELECT * FROM NamedTest WHERE Name = @Name AND Id = :Id;" `
+                -Parameters @{ Name = "Елена"; Id = 1 }
+
+            $res.Id | Should Be 1
+            $res.Name | Should Be "Елена"
+            $res.Score | Should Be 98.5
+            $res.RawBlob.Length | Should Be 3
+            $res.RawBlob[1] | Should Be 0xBB
+        }
+
+        It "Должен поддерживать передачу ключей с явным префиксом (@Name, :Name) и повторное использование параметра в запросе" {
+            Invoke-SqliteQuery -Connection $db -Query "INSERT INTO NamedTest (Id, Name) VALUES (1, 'Анна'), (2, 'Олег');"
+
+            $res = Invoke-SqliteQuery -Connection $db `
+                -Query "SELECT * FROM NamedTest WHERE Name = @TargetName OR Name = :AltName ORDER BY Id;" `
+                -Parameters @{
+                    "@TargetName" = "Олег"
+                    ":AltName"    = "Анна"
+                }
+
+            $res.Count | Should Be 2
+            $res[0].Name | Should Be "Анна"
+            $res[1].Name | Should Be "Олег"
+        }
+
+        It "Должен поддерживать передачу NULL через именованный параметр" {
+            Invoke-SqliteQuery -Connection $db `
+                -Query "INSERT INTO NamedTest (Id, Name) VALUES (@Id, @Name);" `
+                -Parameters @{ Id = 10; Name = $null }
+
+            $res = Invoke-SqliteQuery -Connection $db -Query "SELECT Name FROM NamedTest WHERE Id = 10;"
+            $res.Name | Should Be $null
+        }
+
+        It "Должен выбрасывать исключение при передаче несуществующего в запросе именованного параметра" {
+            {
+                Invoke-SqliteQuery -Connection $db `
+                    -Query "SELECT * FROM NamedTest WHERE Id = @Id;" `
+                    -Parameters @{ WrongParam = 1 }
+            } | Should Throw
+        }
+    }
 }
 

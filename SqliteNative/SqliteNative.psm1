@@ -36,6 +36,9 @@ public class SQLiteNative {
     [DllImport(DllName, EntryPoint = "sqlite3_finalize", CallingConvention = CallingConvention.Cdecl)]
     public static extern int Finalize(IntPtr stmt);
 
+    [DllImport(DllName, EntryPoint = "sqlite3_bind_parameter_index", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int BindParameterIndex(IntPtr stmt, byte[] name);
+
     [DllImport(DllName, EntryPoint = "sqlite3_bind_text", CallingConvention = CallingConvention.Cdecl)]
     public static extern int BindText(IntPtr stmt, int index, byte[] val, int nBytes, IntPtr freePtr);
 
@@ -196,65 +199,115 @@ function Get-SqliteObjectMap {
     return $map
 }
 
+function Set-SqliteSingleParameter {
+    param(
+        [IntPtr]$Statement,
+        [int]$Index,
+        [object]$Value
+    )
+
+    $val = $Value
+
+    # Снимаем все слои PSObject и одноэлементных массивов Object
+    while ($null -ne $val) {
+        if ($val -is [psobject] -and $null -ne $val.BaseObject -and -not ($val.BaseObject -is [psobject])) {
+            if ([object]::ReferenceEquals($val, $val.BaseObject)) { break }
+            $val = $val.BaseObject
+            continue
+        }
+        if ($val -is [System.Collections.IList] -and -not ($val -is [byte[]]) -and $val.Count -eq 1) {
+            $val = $val[0]
+            continue
+        }
+        break
+    }
+
+    if ($null -eq $val) {
+        [void][SQLiteNative]::BindNull($Statement, $Index)
+    }
+    elseif (Test-SqliteByteArray -Value $val) {
+        if ($val.GetType().GetElementType().FullName -eq 'System.Byte') {
+            [void][SQLiteNative]::BindBlob($Statement, $Index, $val, $val.Length, [IntPtr](-1))
+        }
+        else {
+            $byteArr = [System.Array]::CreateInstance([byte], $val.Length)
+            for ($b = 0; $b -lt $val.Length; $b++) {
+                $byteArr[$b] = [byte]$val[$b]
+            }
+            [void][SQLiteNative]::BindBlob($Statement, $Index, $byteArr, $byteArr.Length, [IntPtr](-1))
+        }
+    }
+    elseif ($val.GetType().IsArray -and $val.GetType().GetElementType().FullName -eq 'System.Object') {
+        $byteArr = New-Object 'System.Byte[]' $val.Length
+        for ($b = 0; $b -lt $val.Length; $b++) {
+            $byteArr[$b] = [System.Convert]::ToByte($val[$b])
+        }
+        [void][SQLiteNative]::BindBlob($Statement, $Index, $byteArr, $byteArr.Length, [IntPtr](-1))
+    }
+    elseif ($val -is [int] -or $val -is [long] -or $val -is [bool]) {
+        [void][SQLiteNative]::BindInt64($Statement, $Index, [long]$val)
+    }
+    elseif ($val -is [double] -or $val -is [float] -or $val -is [decimal]) {
+        [void][SQLiteNative]::BindDouble($Statement, $Index, [double]$val)
+    }
+    else {
+        $strBytes = [SQLiteNative]::StringToUTF8($val.ToString())
+        [void][SQLiteNative]::BindText($Statement, $Index, $strBytes, ($strBytes.Length - 1), [IntPtr](-1))
+    }
+}
+
 function Set-SqliteStatementParameters {
     param(
         [IntPtr]$Statement,
-        [System.Collections.IList]$Parameters
+        [object]$Parameters
     )
 
-    for ($i = 0; $i -lt $Parameters.Count; $i++) {
-        $val = $Parameters[$i]
-        
-        # Снимаем все слои PSObject и одноэлементных массивов Object[]
-        while ($null -ne $val) {
-            if ($val -is [psobject] -and $null -ne $val.BaseObject -and -not ($val.BaseObject -is [psobject])) {
-                # Проверяем, не является ли BaseObject самим собой
-                if ([object]::ReferenceEquals($val, $val.BaseObject)) { break }
-                $val = $val.BaseObject
-                continue
-            }
-            if ($val -is [System.Collections.IList] -and -not ($val -is [byte[]]) -and $val.Count -eq 1) {
-                $val = $val[0]
-                continue
-            }
-            break
-        }
-        
-        $idx = $i + 1
-        
-        if ($null -eq $val) {
-            [void][SQLiteNative]::BindNull($Statement, $idx)
-        }
-        elseif (Test-SqliteByteArray -Value $val) {
-            if ($val.GetType().GetElementType().FullName -eq 'System.Byte') {
-                [void][SQLiteNative]::BindBlob($Statement, $idx, $val, $val.Length, [IntPtr](-1))
+    if ($null -eq $Parameters) {
+        return
+    }
+
+    # Режим 1: Именованные параметры (Hashtable / OrderedDictionary)
+    if ($Parameters -is [System.Collections.IDictionary]) {
+        foreach ($key in $Parameters.Keys) {
+            $keyStr = $key.ToString()
+            $paramIdx = 0
+
+            # Если ключ уже содержит префикс (@, :, $), ищем напрямую
+            if ($keyStr.StartsWith('@') -or $keyStr.StartsWith(':') -or $keyStr.StartsWith('$')) {
+                $nameBytes = [SQLiteNative]::StringToUTF8($keyStr)
+                $paramIdx = [SQLiteNative]::BindParameterIndex($Statement, $nameBytes)
             }
             else {
-                $byteArr = [System.Array]::CreateInstance([byte], $val.Length)
-                for ($b = 0; $b -lt $val.Length; $b++) {
-                    $byteArr[$b] = [byte]$val[$b]
+                # Пробуем стандартные префиксы SQLite по очереди
+                foreach ($prefix in @('@', ':', '$')) {
+                    $nameBytes = [SQLiteNative]::StringToUTF8("$prefix$keyStr")
+                    $paramIdx = [SQLiteNative]::BindParameterIndex($Statement, $nameBytes)
+                    if ($paramIdx -gt 0) { break }
                 }
-                [void][SQLiteNative]::BindBlob($Statement, $idx, $byteArr, $byteArr.Length, [IntPtr](-1))
             }
-        }
-        elseif ($val.GetType().IsArray -and $val.GetType().GetElementType().FullName -eq 'System.Object') {
-            # Если PowerShell превратил byte[] в Object[] при передаче через свойства PSCustomObject
-            $byteArr = New-Object 'System.Byte[]' $val.Length
-            for ($b = 0; $b -lt $val.Length; $b++) {
-                $byteArr[$b] = [System.Convert]::ToByte($val[$b])
+
+            if ($paramIdx -eq 0) {
+                throw "Именованный параметр '$keyStr' не найден в SQL-запросе."
             }
-            [void][SQLiteNative]::BindBlob($Statement, $idx, $byteArr, $byteArr.Length, [IntPtr](-1))
+
+            Set-SqliteSingleParameter -Statement $Statement -Index $paramIdx -Value $Parameters[$key]
         }
-        elseif ($val -is [int] -or $val -is [long] -or $val -is [bool]) {
-            [void][SQLiteNative]::BindInt64($Statement, $idx, [long]$val)
-        } 
-        elseif ($val -is [double] -or $val -is [float] -or $val -is [decimal]) {
-            [void][SQLiteNative]::BindDouble($Statement, $idx, [double]$val)
+        return
+    }
+
+    # Режим 2: Позиционные параметры (?)
+    if ($Parameters -is [System.Collections.IList] -and -not ($Parameters -is [string]) -and -not (Test-SqliteByteArray -Value $Parameters)) {
+        for ($i = 0; $i -lt $Parameters.Count; $i++) {
+            Set-SqliteSingleParameter -Statement $Statement -Index ($i + 1) -Value $Parameters[$i]
         }
-        else {
-            $strBytes = [SQLiteNative]::StringToUTF8($val.ToString())
-            [void][SQLiteNative]::BindText($Statement, $idx, $strBytes, ($strBytes.Length - 1), [IntPtr](-1))
-        }
+    }
+    else {
+        Set-SqliteSingleParameter -Statement $Statement -Index 1 -Value $Parameters
+    }
+
+
+    for ($i = 0; $i -lt $paramList.Count; $i++) {
+        Set-SqliteSingleParameter -Statement $Statement -Index ($i + 1) -Value $paramList[$i]
     }
 }
 
@@ -362,13 +415,16 @@ function Close-SqliteDatabase {
 .PARAMETER Connection
     Активный объект подключения SqliteNative.Connection.
 .PARAMETER Query
-    Текст SQL-запроса. Используйте символ '?' для подстановки параметров.
+    Текст SQL-запроса. Используйте '?' для позиционных параметров или '@Name' / ':Name' / '$Name' для именованных.
 .PARAMETER Parameters
-    Массив значений для подстановки вместо символов '?' в порядке их следования.
-.EXAMPLE
-    Invoke-SqliteQuery -Connection $db -Query "CREATE TABLE Users (Id INTEGER PRIMARY KEY, Name TEXT);"
+    Массив значений для позиционных параметров ('?') или хэш-таблица (@{ Name = "Иван" }) для именованных параметров.
 .EXAMPLE
     Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Users WHERE Id = ?;" -Parameters @(42)
+.EXAMPLE
+    Invoke-SqliteQuery -Connection $db -Query "SELECT * FROM Users WHERE Name = @Name AND Active = :Active;" -Parameters @{
+        Name   = "Иван"
+        Active = 1
+    }
 .OUTPUTS
     System.Management.Automation.PSCustomObject
 #>

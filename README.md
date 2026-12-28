@@ -137,6 +137,19 @@ Invoke-SqliteTransaction -Connection $db -ScriptBlock {
 }
 ```
 
+**Named Parameters (`@Name`, `:Name`, `$Name`)**
+
+In addition to positional parameters (`?`), `Invoke-SqliteQuery` accepts a hashtable (`@{ ... }`) for named placeholders. Including the prefix (`@`, `:`, or `$`) in dictionary keys is optional—the module resolves it automatically:
+
+```powershell
+Invoke-SqliteQuery -Connection \$db `
+    -Query "SELECT * FROM Users WHERE Name = @Name AND Age >= :MinAge;" `
+    -Parameters @{
+        Name   = "John"
+        MinAge = 25
+    }
+```
+
 ---
 
 ### 5. `Add-SqliteData`
